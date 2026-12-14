@@ -62,6 +62,8 @@ order:
   scan_interval: 5m # MQ 正常时的兜底扫描频率
   scan_interval_degraded: 10s # MQ 投递失败/未启用时自动切到该频率
   scan_batch: 200 # 每轮最多扫描多少张订单
+  idempotency_ttl: 24h # 同一 Idempotency-Key 的去重窗口
+  idempotency_lock_ttl: 60s # 「处理中」占位有效期，防止进程崩溃后同 key 永久卡住
 
 mq:
   enabled: true # 本地没有 RocketMQ 时设为 false，程序自动只走扫表

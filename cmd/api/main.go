@@ -22,6 +22,7 @@ import (
 	"mall/internal/service"
 	"mall/pkg/cache"
 	"mall/pkg/database"
+	"mall/pkg/idem"
 	"mall/pkg/logger"
 	"mall/pkg/metrics"
 	"mall/pkg/mq"
@@ -195,10 +196,21 @@ func run() error {
 	}
 
 	cartSvc := service.NewCartService(cartRepo, productRepo)
+	// 幂等键：与闸门同样 fail-open，Redis 不可用时靠 orders.uk_user_idem 兜底
+	idemStore := idem.New(cacheClient, cfg.Redis.KeyPrefix,
+		cfg.Order.IdempotencyTTL, cfg.Order.IdempotencyLockTTL,
+	)
+	if idemStore != nil {
+		logger.L().Info("下单幂等键已启用",
+			zap.Duration("ttl", cfg.Order.IdempotencyTTL),
+			zap.Duration("lock_ttl", cfg.Order.IdempotencyLockTTL),
+		)
+	}
 	orderSvc := service.NewOrderService(db, orderRepo, cartRepo, productRepo, service.OrderServiceConfig{
 		Cache:   cacheClient,
 		MQ:      orderProducer,
 		Gate:    gate,
+		Idem:    idemStore,
 		Timeout: cfg.Order.Timeout,
 		Metrics: metricsReg,
 	})

@@ -64,6 +64,7 @@ cd scripts
 npm run db:init      # 等价于 npx ts-node --transpile-only db-init.ts
 npm run smoke        # 等价于 npx ts-node --transpile-only smoke.ts
 npm run mq-test      # 等价于 npx ts-node --transpile-only mq-test.ts
+npm run idem-test    # 幂等键：并发同 key 只生成一笔订单
 npm run reset -- --yes   # 清库（数据库 + Redis + RocketMQ）
 npm run typecheck    # tsc --noEmit，做完整类型检查
 ```
@@ -183,7 +184,36 @@ npx ts-node --transpile-only mq-test.ts --product-id 1 --expect 65 --max-wait 18
 
 ---
 
-## 八、清库（数据库 + Redis + RocketMQ）
+## 八、下单幂等键测试（idem-test.ts）
+
+```powershell
+cd scripts
+npx ts-node --transpile-only idem-test.ts
+```
+
+前置：`db-init.ts` 已执行（含 `006_order_idempotency.sql`），服务已启动。
+
+断言：
+
+| 场景 | 预期 |
+| --- | --- |
+| 同一 `Idempotency-Key` 并发 10 次下单 | 只生成 1 笔订单，库存只减 1，其余返回 `409 / 40008` |
+| 同 key 串行重放 | 返回同一 `order_id`，库存不再变化 |
+| key 含非法字符 | 400（参数错误） |
+
+手工验证：
+
+```powershell
+curl -X POST http://127.0.0.1:8080/api/v1/orders `
+  -H "Authorization: Bearer <token>" `
+  -H "Idempotency-Key: 6f1c2b9e-..." `
+  -H "Content-Type: application/json" `
+  -d '{"cart_item_ids":[1],"receiver_name":"张三","receiver_phone":"13800000000","receiver_address":"测试地址"}'
+```
+
+重复执行同一条 curl（key 不变）应返回同一个订单 id。
+
+## 九、清库（数据库 + Redis + RocketMQ）
 
 不可撤销操作，默认只打印计划，**必须加 `--yes` 才执行**：
 

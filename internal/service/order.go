@@ -19,6 +19,7 @@ import (
 	"mall/pkg/cache"
 	"mall/pkg/database"
 	"mall/pkg/errs"
+	"mall/pkg/idem"
 	"mall/pkg/logger"
 	"mall/pkg/metrics"
 	"mall/pkg/mq"
@@ -45,6 +46,9 @@ type OrderService struct {
 
 	// 指标（可为 nil，关闭时所有调用都是空操作）
 	metrics *metrics.Metrics
+
+	// 幂等键去重：Redis 快速拦截，MySQL 唯一索引兜底；nil 表示未启用
+	idem *idem.Store
 }
 
 // OrderServiceConfig 订单服务的可选依赖，避免构造函数参数爆炸。
@@ -52,6 +56,7 @@ type OrderServiceConfig struct {
 	Cache   *cache.Client
 	MQ      mq.Producer
 	Gate    *stock.Gate
+	Idem    *idem.Store
 	Timeout time.Duration // 待支付超时，同时也是延迟消息的延迟时长
 	Metrics *metrics.Metrics
 }
@@ -73,6 +78,7 @@ func NewOrderService(
 		mq:       cfg.MQ,
 		delay:    cfg.Timeout,
 		metrics:  cfg.Metrics,
+		idem:     cfg.Idem,
 	}
 	s.mqHealthy.Store(cfg.MQ != nil)
 	return s
@@ -112,9 +118,14 @@ func (s *OrderService) publishTimeout(order *model.Order) {
 	s.metrics.MQMessage("produce", "success")
 }
 
-// Create 从购物车下单，并按结果记录指标（成功 / 明确库存不足 / 其它异常）。
-func (s *OrderService) Create(ctx context.Context, userID uint64, req dto.CreateOrderReq) (*model.Order, error) {
-	order, err := s.create(ctx, userID, req)
+// Create 下单入口：带 Idempotency-Key 时先做幂等去重，最后统一记结果指标。
+func (s *OrderService) Create(
+	ctx context.Context,
+	userID uint64,
+	req dto.CreateOrderReq,
+	idempotencyKey string,
+) (*model.Order, error) {
+	order, err := s.createIdempotent(ctx, userID, req, idempotencyKey)
 	switch {
 	case err == nil:
 		s.metrics.OrderCreated("success")
@@ -124,6 +135,92 @@ func (s *OrderService) Create(ctx context.Context, userID uint64, req dto.Create
 		s.metrics.OrderCreated("error")
 	}
 	return order, err
+}
+
+// createIdempotent 幂等包装：抢锁 → 下单 → 回填订单号；失败释放占位符。
+//
+// 三个分支：
+//   - 抢到锁：正常下单，成功后把占位符换成订单号；
+//   - 处理中：上一个同 key 请求还没结束，返回 409 让客户端稍后重试；
+//   - 已完成：直接回查并返回同一笔订单（幂等重放）。
+//
+// Redis 不可用时 fail-open 继续下单，只靠 uk_user_idem 兜底——和闸门同一原则：
+// 去重能力可以降级，建单能力不能中断。
+func (s *OrderService) createIdempotent(
+	ctx context.Context,
+	userID uint64,
+	req dto.CreateOrderReq,
+	key string,
+) (*model.Order, error) {
+	if key == "" {
+		return s.create(ctx, userID, req, "")
+	}
+	if err := validateIdempotencyKey(key); err != nil {
+		return nil, err
+	}
+
+	state, token, _, err := s.idem.Begin(ctx, userID, key)
+	if err != nil {
+		logger.L().Warn("幂等键抢锁失败，降级为唯一索引兜底",
+			zap.Uint64("user_id", userID), zap.Error(err))
+	} else {
+		switch state {
+		case idem.StateInFlight:
+			return nil, errs.New(errs.CodeRequestInFlight, "")
+		case idem.StateDone:
+			return s.replayByIdempotencyKey(ctx, userID, key)
+		}
+	}
+
+	order, err := s.create(ctx, userID, req, key)
+	if err == nil {
+		if cErr := s.idem.Complete(ctx, userID, key, token, order.OrderNo); cErr != nil {
+			logger.L().Warn("幂等键回填失败，依赖唯一索引兜底", zap.Error(cErr))
+		}
+		return order, nil
+	}
+
+	// 唯一索引冲突：同 key 的并发请求已经建单，回查返回同一笔，不能把 1062 抛给用户
+	if repository.IsDuplicateKey(err) {
+		if existing, qErr := s.replayByIdempotencyKey(ctx, userID, key); qErr == nil {
+			// 本请求没抢到锁（token 为空），用无条件写入把结果补上
+			_ = s.idem.Remember(context.WithoutCancel(ctx), userID, key, existing.OrderNo)
+			return existing, nil
+		}
+	}
+	_ = s.idem.Abort(context.WithoutCancel(ctx), userID, key, token)
+	return nil, err
+}
+
+// replayByIdempotencyKey 按幂等键回查订单；查不到说明 Redis 记录比库新（清库/回滚），
+// 释放占位符让客户端重试，而不是返回一个并不存在的订单。
+func (s *OrderService) replayByIdempotencyKey(ctx context.Context, userID uint64, key string) (*model.Order, error) {
+	existing, err := s.orders.GetByUserAndIdempotencyKey(ctx, userID, key)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Redis 说已完成，库里却没有：脏记录，删掉让客户端重试
+			_ = s.idem.Forget(context.WithoutCancel(ctx), userID, key)
+			return nil, errs.New(errs.CodeRequestInFlight, "")
+		}
+		return nil, errs.Wrap(err, errs.CodeInternal, "查询幂等订单失败")
+	}
+	return existing, nil
+}
+
+// validateIdempotencyKey 限制长度与字符集：key 会拼进 Redis key 和唯一索引，
+// 不做校验等于允许任意字符串落库。
+func validateIdempotencyKey(key string) error {
+	if len(key) == 0 || len(key) > 64 {
+		return errs.New(errs.CodeInvalidParam, "Idempotency-Key 长度必须在 1~64 之间")
+	}
+	for _, ch := range key {
+		switch {
+		case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9', ch == '-', ch == '_':
+		default:
+			return errs.New(errs.CodeInvalidParam, "Idempotency-Key 只能包含字母、数字、- 和 _")
+		}
+	}
+	return nil
 }
 
 // isStockNotEnough 区分「明确的库存不足」和「其它失败」：
@@ -140,7 +237,12 @@ func isStockNotEnough(err error) bool {
 //  2. 按 product_id 升序扣库存（固定加锁顺序，避免死锁）
 //  3. 用数据库当前价格计算总额，不信任客户端
 //  4. 写订单与明细快照，删除已下单的购物车项
-func (s *OrderService) create(ctx context.Context, userID uint64, req dto.CreateOrderReq) (*model.Order, error) {
+func (s *OrderService) create(
+	ctx context.Context,
+	userID uint64,
+	req dto.CreateOrderReq,
+	idempotencyKey string,
+) (*model.Order, error) {
 	var (
 		created    *model.Order
 		productIDs []uint64
@@ -207,6 +309,7 @@ func (s *OrderService) create(ctx context.Context, userID uint64, req dto.Create
 		order := &model.Order{
 			OrderNo:         orderNo,
 			UserID:          userID,
+			IdempotencyKey:  idemKeyPtr(idempotencyKey),
 			TotalAmount:     total,
 			Status:          model.OrderStatusPending,
 			ReceiverName:    req.ReceiverName,
@@ -239,6 +342,15 @@ func (s *OrderService) create(ctx context.Context, userID uint64, req dto.Create
 	s.publishTimeout(created)
 
 	return created, nil
+}
+
+// idemKeyPtr 空串写成 NULL：MySQL 唯一索引允许多个 NULL，
+// 否则所有「没带幂等键」的老请求会互相冲突，第二单直接 1062。
+func idemKeyPtr(key string) *string {
+	if key == "" {
+		return nil
+	}
+	return &key
 }
 
 // List 我的订单分页。

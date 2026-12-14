@@ -2,8 +2,10 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 
 	"mall/internal/model"
@@ -23,6 +25,8 @@ type OrderRepository interface {
 	ListExpiredPending(ctx context.Context, before time.Time, limit int) ([]model.Order, error)
 	// CancelIfPending 系统取消：只把待支付改成已取消，不校验归属。
 	CancelIfPending(ctx context.Context, id uint64) (int64, error)
+	// GetByUserAndIdempotencyKey 按幂等键查订单，供重复请求回放。
+	GetByUserAndIdempotencyKey(ctx context.Context, userID uint64, key string) (*model.Order, error)
 }
 
 type orderRepository struct {
@@ -131,4 +135,29 @@ func (r *orderRepository) CancelIfPending(ctx context.Context, id uint64) (int64
 		Where("id = ? AND status = ?", id, model.OrderStatusPending).
 		Update("status", model.OrderStatusCanceled)
 	return result.RowsAffected, result.Error
+}
+
+// GetByUserAndIdempotencyKey 按「用户 + 幂等键」查订单，用于重复请求回放。
+// 依赖 uk_user_idem，查不到返回 gorm.ErrRecordNotFound。
+func (r *orderRepository) GetByUserAndIdempotencyKey(ctx context.Context, userID uint64, key string) (*model.Order, error) {
+	var order model.Order
+	if err := database.From(ctx, r.db).
+		Preload("Items").
+		Where("user_id = ? AND idempotency_key = ?", userID, key).
+		First(&order).Error; err != nil {
+		return nil, err
+	}
+	return &order, nil
+}
+
+// IsDuplicateKey 判断是否为 MySQL 唯一键冲突（1062）。
+//
+// 幂等键的最终一致性靠 uk_user_idem 兜底：Redis 抢锁被绕过（宕机/清库/过期）时，
+// 并发插入会有一个事务拿到 1062，这里识别出来回查已有订单即可，不能当 500 抛出去。
+func IsDuplicateKey(err error) bool {
+	var myErr *mysql.MySQLError
+	if errors.As(err, &myErr) {
+		return myErr.Number == 1062
+	}
+	return false
 }

@@ -49,6 +49,7 @@ pkg/database            GORM 初始化、Tx（事务上下文透传）、From（
 pkg/cache               Redis 客户端、缓存策略、分布式锁、熔断
 pkg/mq                  RocketMQ 生产者/消费者封装、延迟档位映射
 pkg/stock               库存准入闸门：Redis 原子占位、释放、对账同步
+pkg/idem                下单幂等键：Redis 抢占/回填/释放，MySQL 唯一索引兜底
 pkg/metrics             Prometheus 指标：registry、collector、/metrics handler
 pkg/ctxdata             从 gin.Context 取 user_id 等上下文值
 pkg/utils               JWT、价格转换等工具
@@ -467,6 +468,43 @@ Lua 的关键语义：
 2. **闸门不参与支付**：支付只做 MySQL 的 `locked → sales`，Redis 的扣减在下单时就完成了，天然一致。
 3. **令牌 TTL 必须大于订单超时**（配置校验强制），否则订单还没超时令牌先过期，对账会把可用量写大。
 
+### 8.7 下单幂等键（Phase 3）
+
+入口：`POST /api/v1/orders` 读取请求头 `Idempotency-Key`（客户端生成，一次「下单意图」重试用同一个值）。
+
+**两层去重**（和闸门同一套哲学：Redis 挡重复，MySQL 定权威）：
+
+| 层 | Key / 结构 | 作用 |
+| --- | --- | --- |
+| Redis | `mall:idem:order:{user_id}:{key}` | `SET NX EX idempotency_lock_ttl` 抢占，值为 `P:<token>`（token 每次请求唯一）；成功后覆盖为 `D:<订单号>`，`EX idempotency_ttl`（默认 24h） |
+| MySQL | `orders.uk_user_idem(user_id, idempotency_key)` | Redis 宕机/过期/清库时的最后一道闸；`NULL` 不参与唯一，老客户端不受影响 |
+
+**三种状态**
+
+| Redis 状态 | 处理 |
+| --- | --- |
+| 抢到锁（值=`P:<token>`） | 正常下单，成功后 `Complete` 用自己的 token 把值改成 `D:<订单号>` |
+| 值=`P:` 开头（处理中） | 返回 `409 / 40008 请求处理中，请稍后重试` |
+| 值=`D:` 开头（已完成） | 按 `(user_id, key)` 回查订单，原样返回（幂等重放，200） |
+
+**失败路径**
+
+- 下单失败：`Abort` 删除占位符，客户端可立即重试；
+- 并发穿透 Redis（宕机/过期）：插入时撞 `1062`，捕获后回查已有订单返回，不把数据库错误抛给客户端；
+- Redis 整体不可用：`idem.New` 拿到 nil 或 `Begin` 报错 → **fail-open** 继续下单，只靠唯一索引兜底。
+
+**为什么锁值要带 token**：如果所有请求都写同一个占位符（比如 `P`），后来者在比较「这锁是不是我的」时会误判——
+它会把别人的锁当成自己的，于是绕过互斥去下单，失败后还可能把别人的进度删掉。token 让Begin/Complete/Abort
+只对自己那一次请求生效，这是并发去重能成立的前提。
+
+**取舍（面试主动说）**
+
+1. 同 key 不同 payload 会返回首单结果，服务端不校验请求指纹（可在 Redis value 里加指纹扩展）；
+2. 去重窗口 = `idempotency_ttl`（默认 24h），过期后同 key 会再下一单，这是契约边界；
+3. Redis 只是优化：重复请求的常见路径不落库，极端情况下仍可能有一次 `1062` 回查，但**永远不会重复建单**。
+
+验证脚本：`scripts/idem-test.ts`（并发 10 次同 key 只生成 1 单、重放同 id、非法 key 400）。
+
 ## 9. 配置体系
 
 - 单一来源：`config/config.yaml`（gitignored，本地真实配置）；模板 `config.example.yaml`；
@@ -585,7 +623,7 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 | --- | --- | --- |
 | 库存高并发 | Redis 准入闸门 + MySQL 条件更新，闸门故障自动 fail-open | 已落地（2026-12-14）；后续可按商品做热点分级 |
 | 消息可靠性 | MQ 只做加速，失败降级扫表 | 可加本地消息表保证"必达"，当前不需要 |
-| 幂等 | 订单状态 CAS 已覆盖重复操作 | 可补 `Idempotency-Key` 支持创建类接口 |
+| 幂等 | 订单 CAS + `Idempotency-Key`（Redis 抢占 + 唯一索引兜底） | 可推广到支付/取消等写接口 |
 | 用户通知 | 超时取消不发通知 | 后续可加站内信/MQ 事件 |
 | 监控 | Prometheus 指标已接入（HTTP/缓存/订单/闸门/对账/MQ） | 可加告警规则与 Grafana 面板 |
 | 分类 | 单层 | 可做树形（递归 CTE） |
@@ -604,6 +642,8 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 | 2026-12-14 | 订单 | 取消时释放库存改为尽力而为：商品已删除/锁定数不一致不再阻塞取消，且不凭空回补库存 |
 | 2026-12-14 | 可观测性 | 接入 Prometheus：HTTP、缓存命中、订单结果、闸门裁决、对账收敛、MQ 收发共 12 类指标 |
 | 2026-12-14 | 日志 | RocketMQ SDK 日志默认 warn（屏蔽心跳类 info）；2xx 访问日志、单条超时取消降到 debug |
+| 2026-12-14 | 订单 | 新增 `Idempotency-Key` 下单幂等：Redis 抢占 + `uk_user_idem` 唯一索引兜底，重复请求返回同一订单 |
+| 2026-12-14 | 工程化 | miniredis 单元测试（幂等键 6 例、库存闸门 4 例）、GitHub Actions CI、MIT License |
 
 ## 16. 新增功能时的更新清单
 

@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"strings"
+
 	"github.com/gin-gonic/gin"
 
 	"mall/internal/dto"
@@ -33,7 +35,11 @@ func (ctl *OrderController) Create(c *gin.Context) {
 		return
 	}
 
-	order, err := ctl.orders.Create(c.Request.Context(), userID, req)
+	// Idempotency-Key 由客户端生成（UUID 即可）：同一次「下单意图」重试时保持不变，
+	// 服务端据此保证同一用户只产生一笔订单。
+	idempotencyKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+
+	order, err := ctl.orders.Create(c.Request.Context(), userID, req, idempotencyKey)
 	if err != nil {
 		response.Fail(c, err)
 		return

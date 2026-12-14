@@ -98,6 +98,10 @@ type OrderConfig struct {
 	ScanBatch int `mapstructure:"scan_batch"`
 	// ScanIntervalDegraded MQ 投递失败（或未启用）时的兜底扫描频率
 	ScanIntervalDegraded time.Duration `mapstructure:"scan_interval_degraded"`
+	// IdempotencyTTL 幂等键结果的保留时间（去重窗口）
+	IdempotencyTTL time.Duration `mapstructure:"idempotency_ttl"`
+	// IdempotencyLockTTL 「处理中」占位的有效期，防止进程崩溃后同 key 永久卡住
+	IdempotencyLockTTL time.Duration `mapstructure:"idempotency_lock_ttl"`
 }
 
 // MQConfig RocketMQ 延迟消息配置。
@@ -218,6 +222,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("order.scan_interval", "5m")
 	v.SetDefault("order.scan_batch", 200)
 	v.SetDefault("order.scan_interval_degraded", "10s")
+	v.SetDefault("order.idempotency_ttl", "24h")
+	v.SetDefault("order.idempotency_lock_ttl", "60s")
 	v.SetDefault("mq.enabled", false)
 	v.SetDefault("mq.name_server", "127.0.0.1:9876")
 	v.SetDefault("mq.producer_group", "mall-producer")
@@ -277,6 +283,10 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: order.scan_batch 必须大于 0")
 	case c.Order.ScanIntervalDegraded <= 0:
 		return fmt.Errorf("config: order.scan_interval_degraded 必须大于 0")
+	case c.Order.IdempotencyTTL <= 0:
+		return fmt.Errorf("config: order.idempotency_ttl 必须大于 0")
+	case c.Order.IdempotencyLockTTL <= 0:
+		return fmt.Errorf("config: order.idempotency_lock_ttl 必须大于 0")
 	case c.MQ.Enabled && strings.TrimSpace(c.MQ.NameServer) == "":
 		return fmt.Errorf("config: mq.name_server 不能为空")
 	case c.MQ.Enabled && (c.MQ.ProducerGroup == "" || c.MQ.ConsumerGroup == "" || c.MQ.Topic == ""):

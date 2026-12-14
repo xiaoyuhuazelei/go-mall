@@ -40,6 +40,8 @@ const (
 	CodeProductOffShelf     Code = 40005
 	CodeOrderStatusInvalid  Code = 40006
 	CodeCartEmpty           Code = 40007
+	// CodeRequestInFlight 幂等键仍是「处理中」：同一请求还没跑完，客户端应稍后重试
+	CodeRequestInFlight Code = 40008
 )
 
 var defaultMessages = map[Code]string{
@@ -69,6 +71,7 @@ var defaultMessages = map[Code]string{
 	CodeProductOffShelf:     "商品已下架",
 	CodeOrderStatusInvalid:  "订单状态不允许该操作",
 	CodeCartEmpty:           "购物车为空",
+	CodeRequestInFlight:     "请求处理中，请稍后重试",
 }
 
 // DefaultMessage 返回错误码的默认文案。
@@ -147,7 +150,7 @@ func HTTPStatus(code Code) int {
 		return http.StatusNotFound
 	case CodeStockNotEnough, CodeProductOffShelf, CodeCartQuantityInvalid, CodeCartEmpty:
 		return http.StatusBadRequest
-	case CodeOrderStatusInvalid:
+	case CodeOrderStatusInvalid, CodeRequestInFlight:
 		return http.StatusConflict
 	case CodeTooManyRequests:
 		return http.StatusTooManyRequests

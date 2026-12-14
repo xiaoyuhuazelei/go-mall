@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `id`               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
   `order_no`         VARCHAR(32)     NOT NULL                COMMENT '订单号',
   `user_id`          BIGINT UNSIGNED NOT NULL                COMMENT '下单用户',
+  `idempotency_key`  VARCHAR(64)              DEFAULT NULL   COMMENT '客户端幂等键，同一用户内唯一',
   `total_amount`     BIGINT UNSIGNED NOT NULL DEFAULT 0      COMMENT '总金额，单位：分',
   `status`           TINYINT         NOT NULL DEFAULT 0      COMMENT '0 待支付 1 已支付 2 已取消',
   `receiver_name`    VARCHAR(32)     NOT NULL                COMMENT '收货人',
@@ -27,6 +28,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `updated_at`       DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_order_no` (`order_no`),
+  UNIQUE KEY `uk_user_idem` (`user_id`, `idempotency_key`),
   KEY `idx_user_status_created` (`user_id`, `status`, `created_at`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '订单';
 

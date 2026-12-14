@@ -1,5 +1,8 @@
 # go-mall
 
+[![CI](https://github.com/xiaoyuhuazelei/go-mall/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaoyuhuazelei/go-mall/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 Go 1.22 + Gin + GORM 商城后端：缓存击穿保护、库存防超卖、RocketMQ 超时取消、Prometheus 指标。
 
 > 用于面试展示的完整后端项目：分层清晰、边界明确、关键路径可验证。
@@ -289,7 +292,7 @@ npx ts-node --transpile-only reset.ts --yes    # 执行
 ```
 
 会清空：6 张表（`TRUNCATE`）、`mall:*` 全部缓存与库存 key、RocketMQ 的 topic / 重试 topic / 消费组并重建。
-`--keep-users` 保留用户，`--skip-redis` / `--skip-mq` 跳过对应组件。详见 [scripts/README.md](scripts/README.md) 第八节。
+`--keep-users` 保留用户，`--skip-redis` / `--skip-mq` 跳过对应组件。详见 [scripts/README.md](scripts/README.md) 第九节。
 
 ### 11. 指标（Prometheus）
 
@@ -326,7 +329,7 @@ curl http://127.0.0.1:8080/metrics | Select-String "mall_"
 | PUT | /api/v1/cart/items/:id | ✅ | 修改数量（1~99） |
 | DELETE | /api/v1/cart/items/:id | ✅ | 删除购物车项 |
 | DELETE | /api/v1/cart | ✅ | 清空购物车 |
-| POST | /api/v1/orders | ✅ | 从购物车下单（事务内锁定库存） |
+| POST | /api/v1/orders | ✅ | 从购物车下单（事务内锁定库存），支持 `Idempotency-Key` 头去重 |
 | GET | /api/v1/orders | ✅ | 我的订单分页 |
 | GET | /api/v1/orders/:id | ✅ | 订单详情（含明细快照） |
 | POST | /api/v1/orders/:id/cancel | ✅ | 取消订单并释放锁定库存 |
@@ -375,12 +378,21 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/api/v1/profile `
 
 ## 测试
 
+单元测试（miniredis，不需要起容器）：
+
+```powershell
+go test ./... -race
+```
+
+端到端脚本（需要 MySQL / Redis / RocketMQ 与服务已启动）：
+
 ```powershell
 cd scripts
 npm install                                    # 仅首次
 npx ts-node --transpile-only db-init.ts        # 建表（幂等）
 npx ts-node --transpile-only smoke.ts          # 69 项端到端断言（含缓存与失效断言）
 npx ts-node --transpile-only load.ts --concurrency 20 --stock 5   # 并发防超卖
+npx ts-node --transpile-only idem-test.ts                        # 幂等键：并发同 key 只下一单
 ```
 
 详见 [scripts/README.md](scripts/README.md)。
@@ -438,3 +450,4 @@ $env:MALL_METRICS_PATH = "/metrics"
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：**架构与实现原理（长期维护，改功能时同步更新）**
 - [scripts/README.md](scripts/README.md)：测试脚本用法（建表 / 冒烟 / 压测 / 超时验证）
 - [docs/interview.md](docs/interview.md)：设计与面试讲解提纲
+- [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md)：依赖清单与用途

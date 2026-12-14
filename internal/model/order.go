@@ -25,9 +25,13 @@ func OrderStatusText(status int8) string {
 
 // Order 订单主表。
 type Order struct {
-	ID              uint64     `gorm:"column:id;primaryKey;autoIncrement"`
-	OrderNo         string     `gorm:"column:order_no;type:varchar(32);not null;uniqueIndex:uk_order_no"`
-	UserID          uint64     `gorm:"column:user_id;not null"`
+	ID      uint64 `gorm:"column:id;primaryKey;autoIncrement"`
+	OrderNo string `gorm:"column:order_no;type:varchar(32);not null;uniqueIndex:uk_order_no"`
+	UserID  uint64 `gorm:"column:user_id;not null;uniqueIndex:uk_user_idem,priority:1"`
+	// IdempotencyKey 客户端幂等键：同一用户 + 同一 key 只能有一笔订单。
+	// 用指针是为了让「没传」写成 NULL——MySQL 唯一索引允许多个 NULL，
+	// 否则空串会互相冲突，老客户端第二单就下不了。
+	IdempotencyKey  *string    `gorm:"column:idempotency_key;type:varchar(64);uniqueIndex:uk_user_idem,priority:2"`
 	TotalAmount     int64      `gorm:"column:total_amount;not null;default:0"`
 	Status          int8       `gorm:"column:status;not null;default:0"`
 	ReceiverName    string     `gorm:"column:receiver_name;type:varchar(32);not null"`
