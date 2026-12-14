@@ -1,0 +1,616 @@
+# 商城后端架构与实现原理
+
+> 本文是项目的**长期维护文档**：每新增一个功能模块，同步更新对应章节 + 文末的「变更记录」。
+> 快速上手、命令速查见根目录 [README.md](../README.md)；面试讲法见 [interview.md](interview.md)。
+>
+> 最后更新：2026-12-11
+
+## 1. 项目概览
+
+一个用于面试展示的商城后端：用户 / 分类 / 商品 / 购物车 / 订单，覆盖**鉴权、分页、事务、
+缓存一致性、防超卖、订单状态机、订单超时取消**等后端高频考点。
+
+设计取向：**正确性优先于炫技**。每个组件先回答"它能带来什么、会引入什么故障"，再决定要不要上。
+典型例子：库存最终一致性方案本来可以用 Redis 预占 + 异步落库，最终选择 MySQL 条件更新 +
+RocketMQ 延迟消息兜底，因为后者少一个"权威"、少一套对账。
+
+## 2. 技术栈
+
+| 组件 | 版本 | 用途 |
+| --- | --- | --- |
+| Go | 1.22 | 运行时 |
+| Gin | v1.10 | HTTP 框架 |
+| GORM | v1.25 | ORM（`gorm.io/driver/mysql` v1.5.7） |
+| MySQL | 8.0 | 主存储，事务与行锁 |
+| Redis | 7.x | 商品详情/列表缓存、分布式锁、版本号 |
+| RocketMQ | 4.9.7 | 订单超时延迟消息（18 档固定延迟） |
+| viper | v1.19 | yaml 配置 + 环境变量覆盖 |
+| zap + lumberjack | v1.27 / v2.2 | 结构化日志与滚动切割 |
+| golang-jwt/v5 | v5.2 | JWT（HS256） |
+| bcrypt | x/crypto | 密码哈希 |
+| client_golang | v1.19 | Prometheus 指标（自建 registry，不依赖全局注册表） |
+
+## 3. 目录结构与职责
+
+```text
+cmd/api                 入口：加载配置 → 初始化依赖 → 启动 HTTP / 后台任务 → 优雅退出
+config                  viper 加载、默认值、启动期校验
+internal/model          GORM 实体（表结构、状态常量）
+internal/dto            请求/响应结构体与 binding 校验；金额在此层做「分 ↔ 元」转换
+internal/repository     数据访问接口 + GORM 实现（只写 SQL，不做业务判断）
+internal/service        业务规则、事务边界、领域错误
+internal/controller     HTTP 参数绑定、调用 service、统一响应封装
+internal/middleware     request_id / 访问日志 / panic 恢复 / CORS / JWT 鉴权
+internal/router         路由注册与 controller 注入
+pkg/logger              zap 初始化与全局访问
+pkg/errs                业务错误码、BizError、业务码 → HTTP 状态映射
+pkg/response            统一响应体 {code,message,data,request_id}
+pkg/database            GORM 初始化、Tx（事务上下文透传）、From（取事务连接）
+pkg/cache               Redis 客户端、缓存策略、分布式锁、熔断
+pkg/mq                  RocketMQ 生产者/消费者封装、延迟档位映射
+pkg/stock               库存准入闸门：Redis 原子占位、释放、对账同步
+pkg/metrics             Prometheus 指标：registry、collector、/metrics handler
+pkg/ctxdata             从 gin.Context 取 user_id 等上下文值
+pkg/utils               JWT、价格转换等工具
+deploy                  docker-compose、初始化 SQL、RocketMQ broker 配置
+scripts                 db-init / smoke / load / mq-test / reset（TypeScript + ts-node）
+```
+
+## 4. 分层与依赖规则
+
+依赖方向单向：`router → controller → service → repository → model`。
+
+| 规则 | 原因 |
+| --- | --- |
+| `controller` 不出现 `gorm` / SQL | 数据访问只能通过 repository |
+| `service` 不出现 `gin` | 业务逻辑可被 MQ 消费者、定时任务复用 |
+| `repository` 不做业务判断 | 保持"给我条件、我给你数据"的纯数据层 |
+| `pkg/*` 不 import `internal/*` | 基础设施层不反向依赖业务 |
+| 金额一律用 `int64` 分 | 避免浮点误差；只在 DTO 层转成元字符串 |
+
+## 5. 请求生命周期
+
+```text
+HTTP 请求
+  → middleware：RequestID → AccessLog → Recovery → CORS →（需登录时）Auth
+  → router 匹配
+  → controller：Bind + Validate → 调 service → response.OK / response.Fail
+  → service：业务校验 → 事务（database.Tx）→ repository
+  → repository：GORM 查询（database.From 取当前事务连接）
+  → 返回 model → controller 转 DTO（隐藏 password、金额转元）
+```
+
+- `Auth` 中间件解析 JWT，把 `user_id` 写进 `gin.Context`，controller 用 `ctxdata.UserID(c)` 取出；
+- 所有响应都走 `response.OK/Fail`，保证 `{code,message,data,request_id}` 结构一致；
+- `Recovery` 捕获 panic 转 500，并记录堆栈，避免进程被单个请求打挂。
+
+## 6. 统一响应与错误码
+
+```json
+{ "code": 0, "message": "ok", "data": {}, "request_id": "..." }
+```
+
+错误码按段位划分（`pkg/errs`）：
+
+| 段位 | 含义 | 示例 |
+| --- | --- | --- |
+| 1xxxx | 通用 | 10000 内部错误、10001 参数错误、10003 未登录、10005 限流 |
+| 2xxxx | 用户 / 鉴权 | 20001 用户不存在、20002 用户名已存在、20003 密码错误、20004 token 失效 |
+| 3xxxx | 分类 / 商品 | 30005 商品不存在、30006 价格非法、30007 库存非法 |
+| 4xxxx | 购物车 / 订单 | 40001 购物车项不存在、40003 订单不存在、40004 库存不足、40005 已下架、40006 状态不允许、40007 购物车为空 |
+
+业务码到 HTTP 状态的映射集中在 `errs.HTTPStatus`，例如：
+
+- 40004 / 40005 → `400`
+- 40006（重复取消、重复支付）→ `409`
+- 20003 密码错误 → `401`
+
+## 7. 数据模型与索引
+
+| 表 | 关键字段 | 索引 / 约束 |
+| --- | --- | --- |
+| `users` | username、password(bcrypt)、email、status | `uk_username`、`uk_email`、`idx_deleted_at` |
+| `categories` | parent_id、name、sort | 软删除；删除前校验子分类与商品 |
+| `products` | price(分)、**stock**、**locked_stock**、**sales**、status | `idx_category_id`、`idx_status` |
+| `cart_items` | user_id、product_id、quantity | `uk_user_product`（最左前缀即 user_id） |
+| `orders` | order_no、user_id、total_amount、status、paid_at | `uk_order_no`、`idx_user_status_created`、`idx_status_created` |
+| `order_items` | order_id、product_id、**商品名与单价快照** | `idx_order_id` |
+
+两个可以展开讲的点：
+
+1. `cart_items` 只建 `(user_id, product_id)` 唯一索引：「按用户查购物车」走最左前缀，再建 `idx_user_id` 是浪费。
+2. `orders` 两个联合索引服务两种查询：用户维度 `(user_id,status,created_at)`、系统维度 `(status,created_at)`（超时扫描）。
+
+## 8. 核心实现
+
+### 8.1 鉴权
+
+- 注册：bcrypt 哈希后入库，响应不回传 password；
+- 登录：校验密码 → 签发 JWT（`sub=user_id`，HS256，默认 24h）；
+- 鉴权中间件：解析失败/过期 → 20004 → HTTP 401；
+- 越权：订单/购物车查询一律带 `user_id` 条件，查不到就是 404，不泄露"存在但不属于你"。
+
+### 8.2 商品缓存（`pkg/cache` + `internal/service/product.go`）
+
+**详情缓存**：cache-aside + 逻辑过期。
+
+```text
+key:    mall:product:detail:{id}
+value:  {"expire_at": <unix 秒>, "data": {...}}   ← 逻辑过期信封
+物理 TTL: max(逻辑 TTL * 3, stale_retention)
+```
+
+读流程：
+
+```text
+GET key
+ ├ 不存在       → 回源 DB → 写缓存 → MISS
+ ├ 存在且未过期 → 直接返回 → HIT
+ └ 存在但已过期 → 返回旧值 → STALE → 后台 singleflight 刷新
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant S as ProductService
+    participant R as Redis
+    participant DB as MySQL
+
+    C->>S: GET /api/v1/products/{id}
+    S->>R: GET mall:product:detail:{id}
+    alt key 不存在
+        R-->>S: nil
+        S->>DB: SELECT * FROM products WHERE id=?
+        alt 查到
+            S->>R: SET 信封 EXP physicalTTL
+            S-->>C: 200 · X-Cache: MISS
+        else 查不到
+            S->>R: SET "__NULL__" EXP null_ttl
+            S-->>C: 404 · X-Cache: MISS
+        end
+    else key 存在且未逻辑过期
+        R-->>S: {expire_at, data}
+        S-->>C: 200 · X-Cache: HIT
+    else key 存在但已逻辑过期
+        R-->>S: {expire_at, data}（旧值）
+        S-->>C: 200 · X-Cache: STALE
+        S->>S: 触发后台刷新（见下图）
+    end
+```
+
+**后台刷新**（STALE 之后的异步路径）：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as ProductService
+    participant SF as singleflight
+    participant R as Redis
+    participant DB as MySQL
+
+    S->>S: refreshAsync(key, id)
+    S->>S: allowRefresh(key)? 查退避表
+    alt 仍在退避窗口
+        S-->>S: 跳过本次刷新
+    else 允许刷新
+        S->>SF: DoChan(key)
+        SF->>R: SET {key}:lock token NX EX lock_ttl
+        alt 抢锁成功
+            R-->>SF: OK
+            SF->>R: GET {key}
+            alt 其他实例已刷新且未过期
+                R-->>SF: 新值
+                SF-->>S: 直接复用，不再回源
+            else 仍需回源
+                SF->>DB: SELECT * FROM products WHERE id=?
+                alt 查到
+                    DB-->>SF: row
+                    SF->>R: SET 信封 EXP physicalTTL
+                    SF->>S: 成功 → 清除退避计数
+                else 查不到（已删除）
+                    SF->>R: DEL {key}
+                    SF->>S: 记为失败 → 进入退避
+                end
+            end
+            SF->>R: Lua 比对 token 后 DEL 锁
+        else 抢锁失败
+            R-->>SF: nil
+            SF-->>S: 放弃，下一次读再试
+        end
+    end
+```
+
+> 刷新超时取 `lock_ttl × 2/3`（默认 5s → 约 3.3s），保证"锁到期前刷新一定结束"，
+> 不会出现两个实例同时回源。失败后按 `min(1s × 2^(n-1), 30s)` + 50% 抖动退避。
+
+关键设计：
+
+| 问题 | 方案 |
+| --- | --- |
+| 缓存击穿 | Redis 分布式锁 `{key}:lock`（SETNX + TTL），拿不到锁就回源，避免无限等待 |
+| 缓存穿透 | 查不到也写空值标记 `"__NULL__"`，TTL 30s（防恶意刷不存在的 id） |
+| 缓存雪崩 | TTL 抖动：`TTL / jitter_ratio`（默认 5，即 20%），可配 0 关闭 |
+| 刷新风暴 | `singleflight.DoChan` 合并同 key 刷新，带超时 `min(1s*2^(n-1),30s)` + 抖动退避 |
+| 锁误删 | Lua 比较 value 后再 DEL |
+| Redis 故障 | 熔断：连续失败 3 次 → 30s 内跳过缓存；半开时只放一个探测请求 |
+| 列表缓存 | 版本号 `mall:ver:product:list`，商品写操作 INCR；列表 key 带版本 + 参数 hash |
+| 脏读 | 所有商品写操作在**事务提交后**失效详情 key + 递增列表版本 |
+
+`X-Cache` 响应头（详情与列表都有）：`MISS` / `HIT` / `STALE`，用于验证缓存行为。
+
+**列表缓存**：没有逻辑过期，只用"版本号 + 短 TTL + singleflight"。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant S as ProductService
+    participant SF as singleflight
+    participant R as Redis
+    participant DB as MySQL
+
+    C->>S: GET /api/v1/products?page=1&size=10
+    S->>R: GET mall:ver:product:list
+    alt 版本号不存在
+        R-->>S: nil → 视为 0
+    else 存在
+        R-->>S: v
+    end
+    S->>S: 参数 hash → key = mall:product:list:{v}:{hash}
+    S->>R: GET key
+    alt 命中
+        R-->>S: {items, total}
+        S-->>C: 200 · X-Cache: HIT
+    else 未命中
+        S->>SF: DoChan(key)
+        SF->>DB: SELECT ... LIMIT/OFFSET + COUNT
+        DB-->>SF: rows, total
+        SF->>R: SET key EXP list_ttl
+        SF-->>S: payload
+        S-->>C: 200 · X-Cache: MISS
+    end
+
+    Note over S,R: 商品创建/更新/上下架/删除、分类改名<br/>→ 事务提交后 INCR mall:ver:product:list<br/>版本号一变，所有旧 list key 自然失效
+```
+
+> 列表**不加分布式锁**：列表 key 数量多、重建便宜，用 singleflight 合并本进程的并发回源就够了；
+> 详情 key 才值得上跨实例的分布式锁。这是刻意的不对称设计。
+
+### 8.3 库存模型（`locked_stock`）
+
+库存拆成三个数，语义清晰且支持"先锁后付"：
+
+| 字段 | 含义 |
+| --- | --- |
+| `stock` | 可售库存（C 端展示、下单扣减的目标） |
+| `locked_stock` | 已锁定（待支付订单占用） |
+| `sales` | 销量（**只有支付成功才累加**） |
+
+三条条件 UPDATE，判断与修改在同一个原子操作里：
+
+```sql
+-- 下单：可售 → 锁定
+UPDATE products SET stock = stock - ?, locked_stock = locked_stock + ?
+ WHERE id = ? AND status = 1 AND stock >= ?;
+
+-- 支付：锁定 → 已售
+UPDATE products SET locked_stock = locked_stock - ?, sales = sales + ?
+ WHERE id = ? AND locked_stock >= ?;
+
+-- 取消 / 超时：锁定 → 可售
+UPDATE products SET stock = stock + ?, locked_stock = locked_stock - ?
+ WHERE id = ? AND locked_stock >= ?;
+```
+
+- 返回 0 行：下单 = 库存不足/已下架；取消/超时 = 商品已删除或 `locked_stock` 不足以覆盖本单，
+  记日志后跳过该商品但**照常取消订单**——不凭空回补可售库存（那是人为制造超卖），
+  也不让一个脏商品把取消流程永久卡死（否则扫描每 5s 重试一次、MQ 消息进死信）；
+- 多商品按 `product_id` 升序处理，固定加锁顺序防死锁；
+- 整个下单 = 「锁库存 + 写订单 + 写明细 + 删购物车」一个本地事务。
+
+### 8.4 订单状态机
+
+```text
+pending(0) ──支付──▶ paid(1)
+    │
+    └──取消 / 超时──▶ canceled(2)
+```
+
+- 状态迁移一律 CAS：`UPDATE orders SET status=? WHERE id=? AND user_id=? AND status=?`；
+- 影响行数为 0 → `40006` / HTTP 409，天然防重复支付、重复取消、重复回补库存；
+- `canceled`/`paid` 是终态，没有反向迁移。
+
+### 8.5 订单超时取消（RocketMQ + 扫表兜底）
+
+主路径：下单事务提交后投递延迟消息，消费者拿到 `order_id` 调用 `CancelExpired`（与手动取消同一套 CAS）。
+
+```text
+事务提交 → SendDelay(order_id, level) ──▶ RocketMQ ──▶ 消费者 → CancelExpired
+                                                  失败 → 重投（16 次后 DLQ）
+
+兜底：定时扫描 status=0 AND created_at < now-timeout
+      MQ 正常时按 scan_interval（演示 5s、代码默认 5m）；MQ 异常切到 scan_interval_degraded（10s）
+```
+
+延迟档位映射（4.9.7 只有固定档位，向上取整，只会晚到不会早到）：
+
+```go
+levels = [1s,5s,10s,30s,1m,2m,...,10m,20m,30m,1h,2h]
+30m → level 16
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant S as OrderService
+    participant MQ as RocketMQ
+    participant W as Consumer
+    participant DB as MySQL
+
+    C->>S: POST /api/v1/orders
+    S->>DB: BEGIN · LockStock · 写订单/明细 · 删购物车 · COMMIT
+    S->>MQ: SendDelay(order_id, level)
+    Note over S,MQ: 发送失败只打 WARN，不阻塞下单，扫描兜底
+    MQ-->>W: 到点投递（30m → level 16）
+    W->>DB: UPDATE orders SET status=2 WHERE id=? AND status=0
+    alt CAS 成功（真正取消）
+        W->>DB: UPDATE products SET stock=stock+?, locked_stock=locked_stock-?
+        W->>S: 事务提交后失效商品缓存
+    else CAS 失败（已支付 / 已被手动取消）
+        W-->>MQ: 确认消费，幂等跳过
+    end
+```
+
+要点：
+
+| 场景 | 行为 |
+| --- | --- |
+| 投递失败 | 下单仍成功，打 WARN，`mqHealthy=false`，扫描切到降级频率 |
+| 重复消费 | 状态 CAS 幂等，第二次 0 行影响直接确认成功 |
+| 消息早到 | 校验 `created_at + timeout`，未到期则跳过交给扫表 |
+| 订单已支付 | CAS 失败 → 直接确认，不会误释放库存 |
+| 消费抛错 | 返回 error → RocketMQ 重投 → 进死信 |
+
+### 8.6 库存准入闸门与对账（Phase 2）
+
+MySQL 的条件 UPDATE 能保证不超卖，但在热点商品上，成千上万个"必然失败"的请求仍会打到数据库。
+闸门的作用是**在 Redis 里先挡掉这些请求**，把数据库留给真正可能成功的下单。
+
+边界先划清楚：
+
+> **MySQL 是唯一权威，Redis 只是门槛。**
+> 闸门的任何失败（Redis 挂了、key 没预热、脚本报错）都一律放行，由 MySQL 兜底裁决。
+> 因此系统最坏退化成 Phase 1 的纯 MySQL 模式，而不是拒单。
+
+两个 key：
+
+| key | 类型 | 说明 |
+| --- | --- | --- |
+| `mall:stock:avail:{product_id}` | string | 可售数量，对齐 `products.stock` |
+| `mall:stock:reserve:{order_no}` | hash | 本单占用 `product_id → qty`，TTL = `order.timeout + 10m` |
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant S as OrderService
+    participant R as Redis
+    participant DB as MySQL
+
+    C->>S: POST /api/v1/orders
+    S->>S: 生成 order_no（reserve key 要用）
+    S->>R: Lua acquire（GET + DECRBY + HSET，原子）
+    alt 返回 -1：明确库存不足
+        R-->>S: -1
+        S-->>C: 40004（完全不碰 MySQL）
+    else 返回 -2 / 执行报错：未预热或 Redis 异常
+        R-->>S: -2 / error
+        Note over S: fail-open，记 WARN，继续下单
+        S->>DB: 事务：LockStock + 写订单 + 删购物车
+    else 返回 0：占用成功
+        R-->>S: 0
+        S->>DB: 事务：LockStock + 写订单 + 删购物车
+        alt 事务失败（MySQL 判定库存不足 / 并发）
+            S->>R: release 回滚令牌（幂等）
+        end
+    end
+    Note over S,DB: 支付只改 MySQL（locked → sales）；取消/超时在提交后 release
+```
+
+Lua 的关键语义：
+
+- **原子**：判定与扣减在同一个脚本里，不存在"查到有、扣的时候没了"；
+- **`-2` 表示未预热**：key 不存在时不凭空判定"没库存"，而是跳过闸门——这保证了冷启动即可用；
+- **release 幂等**：以 reserve hash 里的记录为准，没有记录就说明已释放过（或从未占用）；
+- **avail key 缺失时不加库存**：只删 reserve，等对账按 MySQL 值写回，避免凭空调大可用量。
+
+失败语义一览：
+
+| 场景 | 行为 | 结果 |
+| --- | --- | --- |
+| Redis 不可用 / 脚本报错 | `Acquire` 返回 error，调用方放行 | 多打一次 DB，不少卖 |
+| 闸门 key 未预热 | 返回 `-2`，跳过该商品 | 首轮对账后自动预热 |
+| 回滚失败 | WARN + 依赖 TTL + 对账 | 令牌过期或对账覆盖 |
+| 事务提交前进程崩溃 | reserve 有 TTL，对账收敛 | 最多短暂少卖 |
+| 运行中 Redis 重启 | key 全丢 → `-2` → 放行 | 退化为纯 MySQL |
+
+**对账任务**（`internal/service/stock_reconcile.go`）：
+
+```text
+每 reconcile_interval 跑一页：
+  SELECT id, stock, status FROM products WHERE id > cursor ORDER BY id LIMIT batch
+  MGET 这一页的 avail key
+  与 MySQL 比较：缺失或不等 → SET 为 MySQL 值；下架商品 → DEL
+  cursor = 本页最大 id；空页则 cursor = 0（开始下一轮）
+```
+
+- 只写 Redis，不写 MySQL，方向单向收敛；
+- 用 id 游标而非 OFFSET，避免深分页；
+- 启动即跑一轮，兼作预热。
+
+验证方式：
+
+| 步骤 | 预期 |
+| --- | --- |
+| `load.ts --concurrency 20 --stock 5` | 仍然只有 5 单成功、最终 `stock=0`（闸门 + MySQL 双保险） |
+| `redis-cli GET mall:stock:avail:<id>` | 与 `products.stock` 一致（上架商品） |
+| 停掉 Redis 再下单 | 下单成功，日志出现「库存闸门不可用，直接放行由 MySQL 裁决」 |
+| `redis-cli SET mall:stock:avail:<id> 999` | 一个对账周期内被改回真实值 |
+| 取消订单后 | `avail` 回补，reserve hash 里的字段被删除 |
+
+已知取舍（面试可直接讲）：
+
+1. **管理端改库存是覆盖语义**：`SET avail = 新值` 落盘前有毫秒级窗口，闸门按旧值（偏小）拒绝，属于少卖；
+   若 SET 失败则一直偏小，直到下一轮对账。方向永远是少卖，不会超卖。
+2. **闸门不参与支付**：支付只做 MySQL 的 `locked → sales`，Redis 的扣减在下单时就完成了，天然一致。
+3. **令牌 TTL 必须大于订单超时**（配置校验强制），否则订单还没超时令牌先过期，对账会把可用量写大。
+
+## 9. 配置体系
+
+- 单一来源：`config/config.yaml`（gitignored，本地真实配置）；模板 `config.example.yaml`；
+- 所有 key 在 `setDefaults` 里注册，因此支持 `MALL_` 前缀的环境变量覆盖（`MALL_MYSQL_HOST` 等）；
+- 启动期 `validate()` 兜底，配置非法直接失败，不允许"带病启动"（如 `lock_ttl < 2s`、`mq.delay_level > 18`）；
+- 启动日志回显关键生效值（缓存 TTL、抖动、熔断、超时、扫描间隔），避免"改了没生效"。
+
+## 10. 可观测性
+
+### 10.1 日志
+
+- zap JSON，`request_id` 贯穿中间件与业务日志；WARN/ERROR 带关键 id（order_id、product_id、cache key）；
+- 响应头：`X-Request-Id`、`X-Cache`；
+- 启动日志：数据库/Redis/MQ 连接结果、缓存与超时参数、降级状态；
+- 健康检查：`GET /healthz`；
+- 级别口径：2xx 访问日志记 debug、4xx 记 warn、5xx 记 error；扫表汇总只在真有取消/失败时记 info，
+  单条超时取消与"消息早于预期"记 debug——聚合口径交给指标，不靠日志刷；
+- 第三方 SDK：RocketMQ 客户端日志由 `mq.log_level` 单独控制（默认 `warn`），否则会持续输出
+  `update offset to broker success` 这类心跳日志。
+
+### 10.2 Prometheus 指标（`pkg/metrics`）
+
+开关：`metrics.enabled`（默认关闭，`config.yaml` 里打开）；路径 `metrics.path`，默认 `/metrics`。
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `mall_http_requests_total` | Counter | `method`、`route`、`status` | 请求数 |
+| `mall_http_request_duration_seconds` | Histogram | `method`、`route` | 请求耗时 |
+| `mall_http_in_flight_requests` | Gauge | — | 当前并发 |
+| `mall_cache_requests_total` | Counter | `cache`、`result` | 商品详情/列表的 hit/miss |
+| `mall_orders_created_total` | Counter | `result` | `success` / `out_of_stock` / `error` |
+| `mall_orders_canceled_total` | Counter | `trigger` | `user` / `timeout` |
+| `mall_orders_paid_total` | Counter | — | 支付成功数 |
+| `mall_stock_gate_decisions_total` | Counter | `op`、`decision` | 闸门裁决（allow/reject/fail_open/skip_unwarmed/released/no_token/avail_missing） |
+| `mall_stock_gate_errors_total` | Counter | `op` | 闸门 Redis 失败次数 |
+| `mall_stock_reconcile_fixed_total` | Counter | — | 对账修正的 key 数 |
+| `mall_stock_reconcile_run_seconds` | Histogram | — | 单轮对账耗时 |
+| `mall_stock_reconcile_last_success_timestamp` | Gauge | — | 最后一轮成功时间 |
+| `mall_mq_messages_total` | Counter | `role`、`result` | 生产/消费成功失败数 |
+| `mall_mq_consume_seconds` | Histogram | — | 超时消息处理耗时 |
+
+设计要点：
+
+1. **旁路**：`metrics.New(false)` 返回 nil，所有方法在 nil 接收者上空操作（`if m == nil { return }`），业务代码不需要判断开关；
+2. **基数可控**：HTTP 的 `route` 取 `c.FullPath()`（路由模板），未匹配统一记 `unmatched`，否则 `/orders/1`、`/orders/2` 会把时间序列打爆；
+3. **标签只放枚举**：`result`、`decision` 都是有限集合，不把订单号、商品 id 放进标签；
+4. **一次性注册**：自建 `prometheus.Registry`，避免全局默认注册表在单测/多实例下重复注册 panic；同时附带 Go runtime 与 process collector；
+5. **口径与业务一致**：`orders_created` 的 `out_of_stock` 对应业务码 40004，其它错误才记 `error`，避免把校验失败当故障。
+
+常用查询（PromQL）：
+
+```promql
+# 缓存命中率
+sum(rate(mall_cache_requests_total{result="hit"}[5m]))
+  / sum(rate(mall_cache_requests_total[5m]))
+
+# 下单成功率
+sum(rate(mall_orders_created_total{result="success"}[5m]))
+  / sum(rate(mall_orders_created_total[5m]))
+
+# 闸门拦截率（越高说明 Redis 挡掉的无效请求越多）
+sum(rate(mall_stock_gate_decisions_total{op="acquire",decision="reject"}[5m]))
+  / sum(rate(mall_stock_gate_decisions_total{op="acquire"}[5m]))
+
+# P99 接口耗时
+histogram_quantile(0.99, sum by (route) (rate(mall_http_request_duration_seconds_bucket[5m])))
+
+# 对账最近一次成功距今多久（>5m 说明对账卡住了）
+time() - mall_stock_reconcile_last_success_timestamp
+```
+
+> `/metrics` 不鉴权，只适合内网/本地；对外部署时应放在独立端口或由网关限制来源。
+
+## 11. 事务
+
+```go
+database.Tx(ctx, db, func(txCtx context.Context) error {
+    // repository 内部统一 database.From(txCtx, db) 取连接
+})
+```
+
+- 事务句柄通过 context 透传，repository 不需要感知"是否在事务中"；
+- 事务内禁止调用外部 IO（发消息、写缓存）：必须放到提交之后，否则消息可能先于数据可见；
+- 新增写操作时，务必确认"是否需要在提交后失效缓存"。
+
+## 12. 测试体系
+
+| 脚本 / 命令 | 覆盖内容 | 耗时 |
+| --- | --- | --- |
+| `go test ./...` | 单元测试（延迟档位映射、缓存退避边界等） | 秒级 |
+| `scripts/db-init.ts` | 幂等导入 SQL（可重复执行） | 秒级 |
+| `scripts/smoke.ts` | 69 项端到端断言：鉴权/分页/缓存/购物车/订单 | ~10s |
+| `scripts/mq-test.ts` | 超时取消、幂等、支付不误取消 | ~2.5min |
+| `scripts/load.ts` | 并发下单防超卖（N 并发抢 M 库存） | 秒级 |
+
+## 13. 部署
+
+`deploy/docker-compose.yml` 包含：MySQL、Redis、RocketMQ namesrv + broker、两个 app 实例（验证跨进程缓存一致性）。
+
+| 服务 | 端口 | 备注 |
+| --- | --- | --- |
+| mysql | 3306 | 首次启动自动执行 `deploy/sql` |
+| redis | 6379 | AOF 开启 |
+| namesrv | 9876 | RocketMQ 注册中心 |
+| broker | 10911 / 10909 | `broker.conf` 的 `brokerIP1` 决定客户端连哪个地址 |
+| app1 / app2 | 8080 / 8081 | 共用 MySQL/Redis |
+
+两个坑（都已在 compose/README 注明）：
+
+1. broker 用 `user: root` 运行——命名卷 `/home/rocketmq/store` 首次创建是 root 属主，默认用户无写权限时退出码 253 且 `docker logs` 为空（真实日志在 `/home/rocketmq/logs/rocketmqlogs/broker.log`）；
+2. 容器内跑 app 时 `brokerIP1` 要改成 `host.docker.internal`；本机 `go run` 保持 `127.0.0.1`。
+
+## 14. 已知边界与路线图
+
+| 项 | 现状 | 计划 |
+| --- | --- | --- |
+| 库存高并发 | Redis 准入闸门 + MySQL 条件更新，闸门故障自动 fail-open | 已落地（2026-12-14）；后续可按商品做热点分级 |
+| 消息可靠性 | MQ 只做加速，失败降级扫表 | 可加本地消息表保证"必达"，当前不需要 |
+| 幂等 | 订单状态 CAS 已覆盖重复操作 | 可补 `Idempotency-Key` 支持创建类接口 |
+| 用户通知 | 超时取消不发通知 | 后续可加站内信/MQ 事件 |
+| 监控 | Prometheus 指标已接入（HTTP/缓存/订单/闸门/对账/MQ） | 可加告警规则与 Grafana 面板 |
+| 分类 | 单层 | 可做树形（递归 CTE） |
+| 支付 | 模拟支付 | 真实场景需对接支付回调 + 对账 |
+
+## 15. 变更记录
+
+| 日期 | 模块 | 变更 |
+| --- | --- | --- |
+| 2026-12-11 | 库存 | 下单从"直接扣减"改为「可售 / 锁定 / 已售」三态，`sales` 仅在支付时累加 |
+| 2026-12-11 | 订单 | 新增超时自动取消（扫表），补 `idx_status_created` |
+| 2026-12-11 | MQ | 接入 RocketMQ 4.9.7 延迟消息作为主路径，扫表降级为兜底并动态调频 |
+| 2026-12-11 | 脚本 | 新增 `mq-test.ts` 自动化验证超时取消链路 |
+| 2026-12-11 | 文档 | 补充缓存读/后台刷新/列表版本、超时取消的 Mermaid 时序图 |
+| 2026-12-14 | 库存 | 新增 Redis 准入闸门（fail-open）与 id 游标对账，写路径同步 + 取消释放 |
+| 2026-12-14 | 订单 | 取消时释放库存改为尽力而为：商品已删除/锁定数不一致不再阻塞取消，且不凭空回补库存 |
+| 2026-12-14 | 可观测性 | 接入 Prometheus：HTTP、缓存命中、订单结果、闸门裁决、对账收敛、MQ 收发共 12 类指标 |
+| 2026-12-14 | 日志 | RocketMQ SDK 日志默认 warn（屏蔽心跳类 info）；2xx 访问日志、单条超时取消降到 debug |
+
+## 16. 新增功能时的更新清单
+
+1. 本文对应章节（数据模型 → 实现 → 配置）；
+2. 文末「变更记录」加一行；
+3. 根 README 的接口表 / 命令速查（如果新增接口或脚本）；
+4. 新配置项同时改 `config/config.go` 默认值 + 两个 yaml + `README` 配置覆盖示例；
+5. 新增表/字段同时改 `deploy/sql`（新环境）+ 新增幂等迁移文件（存量环境）；
+6. 能自动化的验证写进 `scripts/`，并在本文第 12 节登记；
+7. 新增业务动作时同步补指标（`pkg/metrics` + 第 10.2 节的表）。

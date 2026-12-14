@@ -1,0 +1,634 @@
+# 面试讲解提纲
+
+> 这份文档不是功能清单，而是按「为什么这么设计」组织，方便你在面试时按需取用。
+> 建议先看第 1、3 节（架构与难点），这两块最容易被追问。
+
+---
+
+## 一句话介绍
+
+> 一个用 Go + Gin + GORM 实现的商城后端，覆盖 用户/鉴权 → 分类 → 商品 → 购物车 → 下单 → 支付/取消 的主链路，
+> 强调分层边界、事务一致性和库存并发安全，并配有 69 项端到端断言和并发压测脚本。
+
+---
+
+## 1. 架构与分层
+
+```text
+cmd/api            入口：加载配置 → 初始化日志/DB → 手动装配 → 启动 → 优雅退出
+config             viper 读 yaml + BindEnv，启动即校验，不合法直接退出
+internal/router    路由表 + 中间件挂载
+internal/controller 参数绑定(JSON/URI/Query)、调用 service、统一响应
+internal/service   业务规则、事务边界、领域错误
+internal/repository 纯数据访问，接口 + GORM 实现
+internal/model     GORM 实体，只有字段和 TableName
+internal/dto       请求/响应结构 + binding 校验 + 实体转响应
+pkg                logger / errs / response / database / ctxdata / utils
+```
+
+依赖方向单向：
+
+```text
+router → controller → service → repository → model
+```
+
+三条硬约束（README 里也写了，面试可以直接说）：
+
+1. **controller 不出现 `gorm`，service 不出现 `gin`** —— 越层一眼就能查出来，review 成本低。
+2. **repository 只返回底层错误**（如 `gorm.ErrRecordNotFound`），业务语义由 service 翻译成 `BizError`。
+3. **`pkg/*` 不 import `internal/*`** —— 基础能力不反向依赖业务。
+
+### 事务是怎么穿透分层的
+
+这是分层项目最容易做丑的地方。常见写法是 repository 方法都带一个 `tx *gorm.DB` 参数，一路往下传，签名很快失控。
+
+这里用 **ctx 传递事务连接**：
+
+```go
+// service 只关心 ctx
+database.Tx(ctx, s.db, func(txCtx context.Context) error {
+    // 下游 repository 全部自动复用同一个事务
+    s.products.DecreaseStock(txCtx, ...)
+})
+
+// repository 统一从 ctx 取连接
+func From(ctx context.Context, db *gorm.DB) *gorm.DB {
+    if tx, ok := ctx.Value(txKey{}).(*gorm.DB); ok {
+        return tx.WithContext(ctx)
+    }
+    return db.WithContext(ctx)
+}
+```
+
+好处：service 只管「开事务」，repository 完全不知道事务存在，签名不变。
+
+---
+
+## 2. 关键设计决策
+
+| 决策 | 做法 | 理由 / 可展开点 |
+| --- | --- | --- |
+| 金额 | 数据库 `BIGINT` 存「分」，DTO 用字符串元 | 浮点算钱有精度问题；字符串对外不丢精度；面试常问 |
+| 订单明细 | 下单时写 `product_name` / `price` 快照 | 商品改名或调价后，历史订单不能变 |
+| 错误处理 | `BizError{Code, Message, Err}`，`Err` 只进日志 | 对外文案稳定可测，对内保留堆栈与根因 |
+| 错误码 | 按段位：1xxxx 通用 / 2xxxx 用户 / 3xxxx 商品 / 4xxxx 订单 | 前端可按段位做统一处理，新增模块不冲突 |
+| 响应 | `{code, message, data, request_id}` | request_id 同时出现在响应与日志，方便用户报障定位 |
+| 配置 | viper + 默认值 + 启动校验 + BindEnv | 缺配置直接启动失败，不带病运行 |
+| 日志 | zap + lumberjack，GORM 日志也接 zap | 一套格式、一套级别，避免"两套日志" |
+| 鉴权 | JWT HS256，中间件只验签不查库 | 无状态、易水平扩展；用户状态在 `/profile` 二次校验 |
+| 密码 | bcrypt（cost 10） | 自带 salt，慢哈希抗爆破 |
+| 软删除 | `gorm.DeletedAt` | 商品被删后订单仍能引用 |
+| 分页 | 统一 `PageReq.Normalize()`，size 上限 100 | 防止 `size=100000` 打穿数据库 |
+| 排序 | 服务端白名单映射，不拼接用户输入 | 杜绝 ORDER BY 注入 |
+| 搜索 | `LIKE %kw%` | 已知取舍：索引失效；量大再上全文索引/ES |
+
+---
+
+## 3. 三个值得展开讲的难点
+
+### 难点一：库存超卖（最有含金量）
+
+**错误做法**：
+
+```go
+// 先查后改，两个并发请求会同时读到 stock=1
+product, _ := repo.GetByID(id)
+if product.Stock >= qty {
+    product.Stock -= qty
+    repo.Update(product)
+}
+```
+
+**正确做法**：把"判断"和"扣减"压成一条原子 UPDATE，并把「可售库存」和「锁定库存」分开。
+
+```sql
+-- 下单：可售 → 锁定
+UPDATE products
+   SET stock = stock - ?, locked_stock = locked_stock + ?
+ WHERE id = ? AND status = 1 AND stock >= ?;
+
+-- 支付成功：锁定 → 已售
+UPDATE products
+   SET locked_stock = locked_stock - ?, sales = sales + ?
+ WHERE id = ? AND locked_stock >= ?;
+
+-- 取消 / 超时未支付：锁定 → 可售
+UPDATE products
+   SET stock = stock + ?, locked_stock = locked_stock - ?
+ WHERE id = ? AND locked_stock >= ?;
+```
+
+`RowsAffected == 0` 的含义分三种：
+
+- 下单：可售不足或已下架 → `40004` / `40005`，整单回滚；
+- 支付：锁定数量不足 → 数据被外部改动，回滚并打 ERROR（正常不会发生）；
+- 取消：锁定数量不足 → 同上，避免把库存加成负数。
+
+**为什么安全**：InnoDB 对这条 UPDATE 加行锁，判断和扣减在同一个原子操作里，不存在"两个事务都判断通过"的窗口；`locked_stock >= ?` 让重复释放变成 0 行影响。
+
+**为什么要拆 `locked_stock`**：
+
+- 可售库存 `stock` 真实反映"现在能买多少"，C 端展示不会因为未支付订单而虚少；
+- 销量 `sales` 只在支付成功时累加，语义准确（下单不等于卖出）；
+- 超时取消只需要"释放锁定"，不必判断这单是否支付过——订单状态 CAS 已经保证互斥。
+
+**验证方式**（面试可以直接说这个）：
+
+- `scripts/load.ts --concurrency 20 --stock 5`
+- 20 个用户各加购 1 件，20 个请求同时下单
+- 结论：**成功 5 单、库存不足 15 单、最终 `stock=0`、`locked_stock=5`**，不会出现负数
+
+### 难点二：事务与死锁
+
+下单要同时做「锁库存 + 写订单 + 写明细 + 删购物车」，任何一步失败都要整体回滚，所以整段包在 `database.Tx` 里。
+
+一个容易忽略的点：**加锁顺序**。如果订单 A 先锁商品 1 再锁商品 2，订单 B 反过来，就会互相等待形成死锁。所以下单前按 `product_id` 升序排序，让所有事务以相同顺序申请行锁。
+
+### 难点三：订单状态机（CAS）
+
+取消和支付都不能"先查状态再更新"，否则并发下会重复执行（比如重复回补库存）。
+
+```sql
+-- 取消：只有待支付才能取消
+UPDATE orders SET status = 2 WHERE id = ? AND user_id = ? AND status = 0
+
+-- 支付：只有待支付才能支付
+UPDATE orders SET status = 1, paid_at = ? WHERE id = ? AND user_id = ? AND status = 0
+```
+
+`RowsAffected == 0` → 返回 `40006`。好处：**回补库存只会执行一次**，天然幂等。
+
+### 附带：两个踩过的真实坑
+
+| 坑 | 现象 | 原因 | 解决 |
+| --- | --- | --- | --- |
+| viper 环境变量不生效 | 容器里 `MALL_MYSQL_HOST=mysql` 仍然连 127.0.0.1 | `Unmarshal` 只遍历 `AllKeys()`，仅 `AutomaticEnv` 不够 | 对每个 key 显式 `BindEnv` |
+| Gin 路由冲突 | `/users/:id` + `/users/me` 启动 panic | 同一层级静态段与参数段冲突 | 当前用户接口改成 `/profile` |
+| MySQL 初始化脚本不执行 | 服务启动报 `Table doesn't exist` | `docker-entrypoint-initdb.d` 只在空数据卷执行 | 提供幂等的 `db-init.ts` 手动导入 |
+
+---
+
+## 4. 数据模型
+
+| 表 | 作用 | 关键字段 / 索引 |
+| --- | --- | --- |
+| `users` | 用户 | `uk_username`、`uk_email`（`NULL` 不占唯一）、`idx_deleted_at` |
+| `categories` | 分类 | `parent_id`（0=顶级）、`sort`、软删除 |
+| `products` | 商品 | `price` 存分、`stock`（可售）、`locked_stock`（待支付占用）、`sales`（支付成功才累加）、`status`、`idx_category_id` |
+| `cart_items` | 购物车 | `uk_user_product`（唯一索引最左前缀即 `user_id`，不再单建索引） |
+| `orders` | 订单 | `uk_order_no`、`idx_user_status_created`（用户维度）、`idx_status_created`（超时扫描维度） |
+| `order_items` | 订单明细 | `idx_order_id`、商品名与单价快照 |
+
+索引设计可以讲的两点：
+
+1. `cart_items` 只建 `(user_id, product_id)` 唯一索引——按用户查购物车走最左前缀，多建一个 `idx_user_id` 是浪费。
+2. `orders` 的联合索引顺序是 `(user_id, status, created_at)`，正好覆盖"我的订单按状态筛选、按时间倒序"的查询。
+
+---
+
+## 5. 鉴权链路
+
+```text
+POST /auth/login
+  → 查用户（不存在与密码错误返回同一个 20003，防账号枚举）
+  → bcrypt 比对
+  → 状态校验（禁用返回 20005）
+  → 签发 JWT（uid / username / iss / exp，HS256）
+
+后续请求
+  → middleware.Auth 解析 Bearer token（验签 + 校验 issuer + 校验过期）
+  → 把 user_id 写入 gin.Context
+  → controller 从 ctx 取 user_id 调用 service
+```
+
+**为什么中间件不查库**：JWT 的意义就是无状态，每个请求查一次库等于把无状态优势抵消了。代价是"封禁用户不能立即生效"，补救方案是黑名单（Redis）或短过期 + 刷新 token——可以作为后续优化讲。
+
+---
+
+## 6. 统一响应与错误码
+
+```json
+{ "code": 0, "message": "ok", "data": {}, "request_id": "..." }
+```
+
+| 段位 | 范围 | 说明 |
+| --- | --- | --- |
+| 1xxxx | 10000-10005 | 通用：内部错误、参数、404、401、403、限流 |
+| 2xxxx | 20001-20005 | 用户与认证 |
+| 3xxxx | 30001-30007 | 分类与商品 |
+| 4xxxx | 40001-40007 | 购物车与订单 |
+
+错误码与 HTTP 状态码在 `pkg/errs.HTTPStatus` 里统一映射，controller 不需要关心状态码。
+
+---
+
+## 7. 测试策略
+
+为什么是"接口级黑盒测试"而不是单元测试（面试可能会问）：
+
+- 这个项目的复杂度主要在**事务与并发**，mock repository 的单测恰恰测不到这些；
+- 端到端断言能覆盖「鉴权 → 校验 → 业务 → 事务 → 响应」的完整链路；
+- 单测适合补在纯函数上（`ParsePriceYuan`、`FormatPrice`、`orderBy` 白名单），成本低、收益高。
+
+现有资产：
+
+| 脚本 | 内容 |
+| --- | --- |
+| `scripts/smoke.ts` | 61 项断言：注册/登录/鉴权/分类/商品/购物车/下单/支付/取消/删除守卫 |
+| `scripts/load.ts` | 并发下单压测，验证不超卖 |
+| `scripts/db-init.ts` | 幂等导入 SQL（解决 initdb 只跑一次的问题） |
+
+---
+
+## 8. 已知不足（主动说，比被问出来好）
+
+| 不足 | 影响 | 改进方向 |
+| --- | --- | --- |
+| 下单无幂等键 | 客户端超时重试可能重复下单 | 客户端传 `request_id`，服务端唯一索引去重 |
+| 未支付订单不会自动关闭 | 库存被长期占用 | 定时任务扫描超时订单并取消回补 |
+| 库存是"扣减"而非"预占" | 与支付超时配合不完善 | 下单预占 + 支付确认 + 超时释放 |
+| 关键字搜索走 `LIKE %x%` | 数据量大时全表扫 | 全文索引 / ES |
+| 缓存只覆盖商品详情 | 列表/购物车/订单仍查库 | 热点列表缓存 + 本地二级缓存 |
+| 无接口限流 | 登录接口可被暴力尝试 | 基于 IP/用户的令牌桶 |
+| 分页用 OFFSET | 深分页越翻越慢 | keyset（游标）分页 |
+| 无链路追踪 | 跨服务排查困难 | OpenTelemetry + trace_id |
+
+---
+
+## 9. 高频追问 Q&A
+
+**Q：为什么不用 `AutoMigrate`？**
+A：DDL 当成代码管理，能 review、能回滚、能写注释和索引；AutoMigrate 在改字段类型时行为不可控，生产上风险大。
+
+**Q：为什么 service 返回 `*BizError` 而不是普通 error？**
+A：需要携带「对外文案 + 错误码 + 对内原因」三样信息。controller 只做类型转换，不用 switch 判断业务分支。
+
+**Q：JWT 怎么主动失效？**
+A：目前不能，这是无状态的代价。可加 Redis 黑名单（按 jti）或缩短有效期 + refresh token。
+
+**Q：订单号为什么用「时间戳 + 随机数」？**
+A：可读、可按时间排序、冲突概率低；真正兜底是 `uk_order_no` 唯一索引，插入冲突会报错而不是产生脏数据。
+
+**Q：为什么不给订单加软删除？**
+A：订单是财务数据，业务上只允许状态流转（取消），不允许物理/逻辑删除，否则对账会缺数据。
+
+**Q：库存用乐观锁（version）行不行？**
+A：可以，但高并发下重试成本高、失败率高。扣减场景用条件更新更直接；乐观锁更适合"读多写少、冲突少"的场景。
+
+**Q：多个实例部署，定时任务会不会重复执行？**
+A：会。需要分布式锁（Redis SETNX）或选主，或者用消息队列的延迟消息替代轮询。
+
+**Q：`request_id` 怎么串起来的？**
+A：中间件优先生成/透传 `X-Request-ID`，写入 gin.Context；访问日志与错误日志都带上它，响应体也返回，用户报障时能用它定位整条链路。
+
+**Q：价格为什么不用 `DECIMAL`？**
+A：`DECIMAL` 在 Go 里没有原生类型，要么用字符串要么引第三方 decimal 库。存「分」用 `int64` 最简单也最不容易错，展示层再格式化。
+
+**Q：这套代码要上生产还差什么？**
+A：幂等、限流、超时取消、缓存、监控告警、CI/CD、密钥管理、SQL 变更流程（如 golang-migrate），以及压测与容量评估。
+
+---
+
+## 10. 三分钟演示脚本
+
+1. **启动**：`docker compose -f deploy/docker-compose.yml up -d --build`，`curl /healthz` 返回 ok。
+2. **讲结构**：打开目录树，说明 `router → controller → service → repository → model` 的单向依赖，以及 `controller 不出现 gorm` 这条约束。
+3. **登录**：`POST /auth/login` 拿 token，`GET /profile` 带上它；去掉 token 演示 401 + `10003`。
+4. **下单**：加购 → 下单 → 看库存 10→8；再取消 → 库存回到 10。
+5. **讲超卖**：跑 `load.ts --concurrency 20 --stock 5`，现场看「成功 5 / 库存不足 15 / 最终库存 0」。
+6. **讲缓存**：连续两次 `curl -i /api/v1/products/1`，`X-Cache` 从 `MISS` 变 `HIT`；再从另一个实例（8081）访问，仍然是 `HIT`——两个进程共享同一份 Redis 缓存。
+7. **收尾**：打开 `docs/interview.md` 第 8 节，主动讲已知不足和下一步，比被问出来更加分。
+
+---
+
+## 11. Redis 缓存设计（后加模块）
+
+### 11.1 缓存什么
+
+只缓存 **商品详情** `GET /api/v1/products/:id`：读多写少、热点集中。列表、购物车、订单不缓存——它们要么带用户维度，要么必须实时。
+
+```text
+mall:product:detail:{id}     商品详情 JSON，TTL 60s + 0~20% 随机抖动
+mall:product:detail:{id}     空值标记 "__NULL__"，TTL 30s
+mall:product:detail:{id}:lock  分布式锁，SETNX + 5s 过期
+```
+
+### 11.2 读取流程（重点）
+
+```text
+1. 读缓存
+   ├─ 命中且未逻辑过期 → HIT，直接返回
+   ├─ 命中但已逻辑过期 → STALE，先返回旧值，同时后台异步刷新
+   └─ 未命中（首次访问 / 写操作刚删除缓存）→ 走下面同步回源
+2. singleflight（进程内合并同一 key 的并发请求）
+3. singleflight 内部再查一次缓存（双检）
+4. 尝试 Redis 分布式锁 SETNX(key:lock, token, ttl)
+   ├─ 抢到锁 → 再查一次缓存（三检）→ 回源 DB → 写缓存 → 释放锁（Lua 比对 token）
+   └─ 没抢到 → 说明别的实例正在回源，重试读缓存 5 次 × 50ms
+               仍没有 → 兜底直接查库（宁可多查一次，也不让用户等）
+```
+
+**为什么是 singleflight 在前、Redis 锁在后**：
+
+- singleflight 只解决**单进程**的重复回源，两个实例各有各的 singleflight，挡不住跨进程并发；
+- Redis 锁解决**跨实例**互斥，但它有网络开销，让所有请求都去抢锁是浪费；
+- 先用 singleflight 把本进程的并发压成 1，再让这 1 个去抢分布式锁，两层各管一段，网络开销最小。
+
+### 11.3 四个经典问题
+
+| 问题 | 做法 |
+| --- | --- |
+| 穿透（查不存在的 id） | 空值标记 `__NULL__`，TTL 30s（同样按比例抖动，避免集体过期） |
+| 击穿（热点 key 过期瞬间） | 逻辑过期 + 异步刷新（singleflight + Redis 锁兜底） |
+| 雪崩（大批 key 同时失效） | TTL 加 0~20% 随机抖动（按比例，`redis.jitter_ratio` 可调，0 关闭） |
+| 一致性（改了数据） | 写操作后**删除**缓存（delete-on-write），而不是更新缓存 |
+
+**为什么是删除而不是更新**：并发更新缓存可能把旧值写回去（先查库的请求后写缓存），删除则让下一次读自然回源，顺序问题交给数据库。
+
+### 11.4 锁的安全细节
+
+- 锁的 value 是随机 token，释放时用 Lua 先比对再删除，避免「锁已超时被别人拿走，自己却删了别人的锁」；
+- 锁 TTL 5s 且不自动续期；**后台刷新超时绑定为锁租期的 2/3（≈3.3s）**，保证刷新先于锁过期结束，否则数据库最慢时会恰好失去互斥，多实例同时回源；启动校验 `lock_ttl >= 2s`，防止刷新超时小到必然超时；
+- 真超时了宁可让下一个请求重来，也不引入看门狗复杂度；
+- 释放锁用独立的 `context.Background()`，避免请求被取消后锁一直不释放。
+
+### 11.5 降级
+
+- 启动时连不上 Redis：`WARN` 日志 + 服务继续启动，以无缓存模式运行；
+- 运行中 Redis 报错：读写缓存失败只记日志，业务照常走数据库；
+- 结论：**缓存是加速层，不能变成单点故障**。降级后 QPS 会掉，但功能不挂。
+
+### 11.6 可观测性
+
+商品详情响应带 `X-Cache: HIT|MISS`，测试脚本据此断言「首次 MISS → 再次 HIT → 更新后重新 MISS」，不用去翻 Redis。
+
+### 11.7 已知取舍
+
+- 缓存里包含 `stock`：下单/取消在**事务提交后**删除相关商品缓存，所以不会出现「刚下完单还显示旧库存」；只有并发写的极短窗口内可能读到旧值；
+- 改分类名会失效该分类下所有商品缓存（`ListIDsByCategory` + pipeline），`category_name` 立即更新；
+- 多实例 + 锁只能降低回源概率，不能完全消除（锁超时或 Redis 抖动时仍可能重复查库），属于可接受的「至少一次回源」。
+
+### 11.8 熔断（别让缓存拖慢主流程）
+
+只做「失败就降级」还不够：Redis 网络不通时，每次请求都要白等 2s 读超时，服务会比没缓存还慢。
+
+```text
+连续失败 3 次 → 打开熔断 30s → 期间直接跳过缓存（ErrCircuitOpen）
+冷却结束 → 半开：CAS 只放一个探测请求，其余继续跳过
+探测成功 → 恢复；探测失败 → 立刻重新熔断 30s
+```
+
+实现要点：
+
+- 计数用 `atomic.Int32`，截止时间用 `atomic.Int64`，探测权用 `atomic.Bool` 的 CAS，请求路径无锁；
+- 阈值与冷却来自配置 `redis.breaker_threshold` / `redis.breaker_cooldown`，改配置或环境变量即可调整，不用重新编译；
+- **半开只放一个请求**：否则冷却到点瞬间来一批请求，会一起打到还没恢复的 Redis 上；
+- 熔断期间 `TryLock` 也直接返回，**不做 5×50ms 的锁等待**，避免雪崩时请求集体变慢；
+- 熔断打开时不打 WARN 日志（否则日志本身也会被打爆）；
+- 先序列化再探测熔断：序列化失败不应该占用探测权，否则探测权会被永久占住。
+
+面试可以答：「缓存的失败模式要设计成 fail-fast，而不是 fail-slow。」
+
+### 11.9 逻辑过期（防击穿的另一种解法）
+
+上面的「互斥锁」是**阻塞式**方案：没抢到锁的请求要么等，要么查库。逻辑过期是**非阻塞式**：
+
+```text
+value 外面包一层信封：{ expire_at: UnixNano, data: {...} }
+Redis key 的物理保留时间 = max(逻辑 TTL × 3, redis.stale_retention)
+  —— 逻辑过期后 key 还要撑住一段，才能「返回旧值 + 异步刷新」；但最终必须回收
+
+读的时候：
+  now <= expire_at → 直接返回（HIT）
+  now >  expire_at → 立刻返回旧值（STALE），同时后台异步刷新
+```
+
+对比：
+
+| 维度 | 互斥锁（未命中时重建） | 逻辑过期（过期时先返回旧值） |
+| --- | --- | --- |
+| 请求延迟 | 未命中时阻塞到回源完成 | 只有一次 Redis 读，永不阻塞 |
+| 数据一致性 | 强，读到就是新值 | 最终一致，可能读到旧值 |
+| 缓存缺失 | 会出现（写操作删除后） | 基本不会，key 一直存在 |
+| 实现复杂度 | 中 | 高（信封、异步刷新、去重） |
+
+实现要点：
+
+- 异步刷新用 `singleflight.DoChan`：重复的过期请求不会各起一个 goroutine，也不会阻塞调用方；
+- 刷新协程用独立的 `context.Background()`，否则请求返回后 context 被取消，刷新直接失败；
+- 抢锁前后各查一次缓存，避免重复回源；
+- **刷新失败指数退避**：第 n 次连续失败等待 `min(1s×2^(n-1), 30s)` 再叠加 50% 抖动，数据库抖动时重试频率逐级下降；退避期间请求继续拿旧值；
+- 写操作仍然是**删缓存**：删掉后下一次读是 MISS，走同步路径，保证写后立即可见；
+- 旧格式（裸 JSON、没有信封）被当作已过期，读一次就自动升级成新格式。
+
+**取舍（面试可以直接讲）**：写操作删缓存和异步刷新之间有一个极短窗口，刷新线程可能把旧值写回去，属于最终一致；要强一致就不要缓存，或退回互斥锁方案。
+
+### 11.10 列表缓存（版本号失效）
+
+列表比详情难做，因为过滤组合（页码、分类、关键词、价格区间、排序）是指数级的，**写操作后无法枚举出所有受影响的 key 去删**。
+
+方案是版本号：
+
+```text
+mall:ver:product:list              ← 版本号，写操作时 INCR
+mall:product:list:{version}:{hash} ← 查询条件的哈希进 key
+
+读：GET 版本号 → 拼 key → 命中直接返回
+写：INCR 版本号 → 所有旧 key 立刻不可达，随 TTL 自然回收
+```
+
+实现要点：
+
+- 旧 key **不删除**，靠 `list_ttl`（默认 30s）自然过期，避免 `SCAN` + 批量 `DEL` 打爆 Redis；
+- 载荷是 `{items, total}` 一起缓存，命中时不必再查一次 `COUNT(*)`；
+- 并发回源只用 `singleflight`（同进程合并），**不抢 Redis 锁**：列表回源是单条 SQL，漏一两次可以接受，锁的收益抵不上成本；
+- 库存/销量变化（下单、取消）**不**递增版本号，列表最多陈旧一个 `list_ttl`；下单以数据库的原子扣减为准。如果每笔订单都清列表缓存，命中率会直接崩掉；
+- 创建商品默认下架，不影响上架列表，因此不递增版本号；更新、上下架、删除才递增。
+
+| 场景 | 处理 |
+| --- | --- |
+| 商品改名/改价/上下架/删除 | 详情 key 删除 + 列表版本号 +1 |
+| 下单/取消（库存销量变化） | 只删详情 key，列表等 TTL 过期 |
+| 分类改名 | 删该分类下所有商品详情 key + 列表版本号 +1 |
+
+## 12. 订单超时自动取消（后加模块）
+
+待支付订单会一直占用 `locked_stock`，所以必须有兜底：超时未支付就自动取消并释放锁定。
+
+### 12.1 三种方案
+
+| 方案 | 取消延迟 | 复杂度 | 额外依赖 |
+| --- | --- | --- | --- |
+| 定时扫表 | 最多一个扫描间隔 | 低 | 无 |
+| Redis ZSET 延时队列 | 秒级 | 中 | Redis 必须可用 |
+| MQ 延迟消息 | 秒级 | 高 | 引入 MQ |
+
+**最终选型**：RocketMQ 延迟消息做主路径（秒级精确），定时扫表做兜底（消息丢失/消费者不可用时接管）。两者都走同一套状态 CAS，谁先到谁生效，互不冲突。
+
+单用扫表也能工作，但最坏要等一个扫描周期；单用 MQ 则怕消息丢失和消费者故障。组合起来：正常延迟 ≤ 几秒，故障时兜底可控。
+
+### 12.2 关键实现
+
+```text
+每 10s：
+  SELECT * FROM orders
+   WHERE status = 0 AND created_at < now - 30m
+   ORDER BY id ASC LIMIT 200          -- 走 idx_status_created
+  ↓
+  逐单、每单一个独立事务：
+    UPDATE orders SET status = 2 WHERE id = ? AND status = 0        -- CAS
+    UPDATE products SET stock = stock + ?, locked_stock = locked_stock - ?   -- 逐项释放
+  ↓
+  事务提交后再删商品详情缓存
+```
+
+要点：
+
+- **每单一个事务**：200 单塞进一个事务会锁住太多行，且单张失败要整批回滚；
+- **CAS 幂等**：扫描到取消之间用户可能刚好支付，`status = 0` 条件保证只有一方成功，另一方 0 行影响直接跳过；
+- **多实例安全**：两个容器扫同一批订单也只会有一单被取消一次，不需要分布式调度；
+- **单张失败不中断**：记 WARN，下一轮扫描自然重试；
+- **按 id 升序 + LIMIT**：避免深分页，也避免老订单被新订单饿死。
+
+### 12.3 边界
+
+| 场景 | 结果 |
+| --- | --- |
+| 扫描之后、取消之前用户支付了 | CAS 失败 → 跳过，不会误释放库存 |
+| 用户手动取消与定时任务并发 | 同上，只有一个成功 |
+| 释放库存时 `locked_stock` 不足 / 商品已删除 | 记日志后跳过该商品，**订单照常取消**；不凭空回补可售库存，避免人为超卖 |
+| 服务重启 | 任务随进程退出，重启后继续扫描，未取消的订单不会丢 |
+| 待支付订单堆积超过 `scan_batch` | 下一轮接着扫，按 id 推进不会饿死 |
+
+### 12.4 配置
+
+```yaml
+order:
+  timeout: 30m                  # 超时阈值 = 延迟消息的延迟时长
+  scan_interval: 5m             # MQ 正常时的兜底扫描
+  scan_interval_degraded: 10s   # MQ 失败/未启用时的扫描
+  scan_batch: 200               # 单轮最多处理多少单
+
+mq:
+  enabled: true
+  name_server: 127.0.0.1:9876
+  producer_group: mall-producer
+  consumer_group: mall-order-timeout
+  topic: mall_order_timeout
+  delay_level: 0                # 0 = 按 timeout 自动映射
+```
+
+环境变量：`MALL_ORDER_TIMEOUT` / `MALL_ORDER_SCAN_INTERVAL` / `MALL_ORDER_SCAN_INTERVAL_DEGRADED` / `MALL_ORDER_SCAN_BATCH` / `MALL_MQ_ENABLED` / `MALL_MQ_NAME_SERVER`。
+演示时可以用 `MALL_ORDER_TIMEOUT=1m` 把等待缩短到一分钟。
+
+### 12.5 RocketMQ 延迟消息（主路径）
+
+**为什么用 4.9.7**：延迟消息有 18 个固定档位（1s、5s、10s、30s、1m…30m、1h、2h），30 分钟正好落在第 16 档，不需要 5.x 的 timer wheel 和 proxy 组件。代价是只能取档位，所以做了**向上取整映射**：
+
+```go
+func DelayLevel(delay time.Duration) int {
+	for i, d := range delayLevels {
+		if delay <= d { return i + 1 }
+	}
+	return len(delayLevels) // 超过 2h 固定最高档
+}
+```
+
+向上取整保证消息**只会晚到、不会早到**。如果真的早到（人工配了小档位），消费者会检测 `created_at + timeout` 尚未到期，直接跳过并交给扫表。
+
+**链路**：
+
+```text
+事务提交 → SendDelay(order_id, 延迟=timeout) → 消费端 CancelExpired(orderID)
+```
+
+关键约束：
+
+1. **消息不是强一致的一部分**：发送失败只记 WARN、把 `mqHealthy` 置 false，下单照常成功；
+2. **幂等**：消费端复用 `CancelExpired`，订单状态 CAS 保证重复投递只有第一次生效；
+3. **重试**：`Handle` 返回 error 时 RocketMQ 自动重投，16 次后进死信队列；
+4. **脏消息**（JSON 解析失败）直接确认，避免毒消息刷屏重试。
+
+**降级开关**：
+
+```text
+mqHealthy = 最近一次 SendDelay 是否成功
+   ├ true  → 扫描间隔 5m（兜底）
+   └ false → 扫描间隔 10s（接管）
+```
+
+所以 RocketMQ 整个挂掉时，系统自动退回"纯扫表"模式，对外无感。
+
+**部署注意**：broker 注册到 namesrv 的地址由 `broker.conf` 的 `brokerIP1` 决定。
+
+| 运行方式 | brokerIP1 |
+| --- | --- |
+| 本机 `go run` | `127.0.0.1` |
+| docker compose 里的 app 容器 | `host.docker.internal` |
+
+改完要重启 broker 才生效。
+
+## 13. 库存准入闸门与对账（Phase 2）
+
+**为什么加**：条件 UPDATE 能保证不超卖，但热点商品上大量"必然失败"的请求仍然要打到数据库排队。闸门的作用是先在 Redis 里把它们挡掉，数据库只处理可能成功的请求。
+
+**一句话定位**：Redis 挡流量，MySQL 做裁决——闸门的所有失败路径都放行（fail-open），所以它挂掉只会让系统退回纯 MySQL 模式，不会拒单。
+
+**三个必须说清的设计点**：
+
+1. **`-2` 语义**：avail key 不存在时返回 `-2`，表示"未预热"，跳过闸门而不是判定没库存。冷启动立刻可用，预热交给对账。
+2. **release 幂等**：以 `mall:stock:reserve:{order_no}` 的记录为准，没记录就是已释放；且 avail key 缺失时只删记录、不加库存，等对账写回，避免凭空调大。
+3. **令牌 TTL > 订单超时**（配置强制校验）：否则订单还没到期令牌先过期，对账会把可用量写大。
+
+**对账**：按 id 游标轮转，`MGET` 一页后与 MySQL 比较，不等就覆盖；只写 Redis，从不写 MySQL，方向单向收敛。启动即跑一轮，兼作预热。
+
+**取舍（主动说）**：
+
+- 管理端改库存是覆盖语义，`SET` 落盘前有毫秒级窗口会按旧值（偏小）拒绝 → 少卖不多卖；
+- 回滚令牌失败只打 WARN，靠 TTL + 对账兜底，不做重试队列；
+- 池化不了 Redis 与 MySQL 的原子性，所以从来不承诺"Redis 扣成功就一定下单成功"。
+
+**高频追问**：
+
+| 问题 | 答法 |
+| --- | --- |
+| Redis 挂了怎么办 | fail-open，WARN + 走 MySQL，监控上会看到 DB QPS 上升 |
+| 为什么不让 Redis 当权威 | 那就需要预占 + 异步落库 + 复杂对账，多一个权威多一类不一致 |
+| 怎么证明没超卖 | `load.ts` 20 并发抢 5 件，成功数恒为 5，最终 `stock=0` |
+| 怎么证明对账有效 | 手工把 avail 改成 999，等一轮对账后应回到 MySQL 值 |
+
+## 14. 可观测性：Prometheus 指标
+
+**为什么做**：日志能回答"这一单为什么失败"，指标回答"整体健康吗、故障从什么时候开始"。
+
+**一句话定位**：指标是旁路，关掉或采集失败都不影响主流程；开关是配置项，代码里没有 `if enabled` 分支。
+
+**12 个指标分三层**：
+
+| 层 | 指标 | 能回答什么 |
+| --- | --- | --- |
+| 接口 | `mall_http_requests_total` / `..._duration_seconds` / `..._in_flight_requests` | QPS、错误率、P99、是否堆积 |
+| 业务 | `mall_orders_created_total{result}` / `..._canceled_total{trigger}` / `..._paid_total` / `mall_cache_requests_total` | 下单成功率、超时取消量、缓存命中率 |
+| 中间件 | `mall_stock_gate_decisions_total` / `..._errors_total` / `mall_stock_reconcile_*` / `mall_mq_messages_total` | 闸门挡了多少、什么时候 fail-open、对账是否卡住、MQ 是否在重试 |
+
+**三个必须说清的设计点**：
+
+1. **基数控制**：HTTP 的标签用 `c.FullPath()` 路由模板，不是原始 path——否则 `/orders/1`、`/orders/2` 每个 id 一条时间序列，几天就把 Prometheus 打爆。未匹配路由统一记 `unmatched`。
+2. **标签只放枚举**：`result`、`decision`、`op` 都是有限集合；订单号、商品 id 这类高基数字段一律不进标签，放日志里。
+3. **nil 即关闭**：`metrics.New(false)` 返回 nil，方法在 nil 接收者上直接 return。业务代码不需要判断开关，也不会因为漏判而 panic。
+
+**口径要和业务一致**（容易被追问）：
+
+- `orders_created{result="out_of_stock"}` 对应业务码 40004，是**正常结果**；参数错误、DB 失败才记 `error`；
+- 闸门的 `skip_unwarmed` 和 `fail_open` 要分开：前者是冷启动的正常态，后者才说明 Redis 有问题；
+- 对账的 `last_success_timestamp` 比"修了多少条"更有用——`time() - ...` 超过两个周期就说明任务卡住了。
+
+**高频追问**：
+
+| 问题 | 答法 |
+| --- | --- |
+| 指标会不会拖慢接口 | 内存里原子累加，纳秒级；直方图固定桶，不做分位数计算（分位数交给 PromQL） |
+| 为什么不用 gin-prometheus 中间件 | 它默认拿原始 path 当标签，基数不可控；自己写 10 行反而更安全 |
+| `/metrics` 要不要鉴权 | 本地/内网不鉴权；对外应单独端口或网关限源，不能和业务接口混在一起暴露 |
+| 怎么发现闸门把库存判少了 | `gate_decisions{decision="reject"}` 与 MySQL 实际扣减失败数对比；差异持续存在就查对账 |
+

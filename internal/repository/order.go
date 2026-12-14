@@ -1,0 +1,134 @@
+package repository
+
+import (
+	"context"
+	"time"
+
+	"gorm.io/gorm"
+
+	"mall/internal/model"
+	"mall/pkg/database"
+)
+
+// OrderRepository 订单数据访问。
+type OrderRepository interface {
+	Create(ctx context.Context, order *model.Order) error
+	GetByUserAndID(ctx context.Context, userID, id uint64) (*model.Order, error)
+	// GetByID 按主键查询（含明细），供 MQ 消费者等系统侧使用。
+	GetByID(ctx context.Context, id uint64) (*model.Order, error)
+	ListByUser(ctx context.Context, userID uint64, status *int8, offset, limit int) ([]model.Order, int64, error)
+	UpdateStatusCAS(ctx context.Context, userID, id uint64, from, to int8) (int64, error)
+	MarkPaid(ctx context.Context, userID, id uint64, paidAt time.Time) (int64, error)
+	// ListExpiredPending 查询创建时间早于 before 的待支付订单（含明细），按 id 升序。
+	ListExpiredPending(ctx context.Context, before time.Time, limit int) ([]model.Order, error)
+	// CancelIfPending 系统取消：只把待支付改成已取消，不校验归属。
+	CancelIfPending(ctx context.Context, id uint64) (int64, error)
+}
+
+type orderRepository struct {
+	db *gorm.DB
+}
+
+func NewOrderRepository(db *gorm.DB) OrderRepository {
+	return &orderRepository{db: db}
+}
+
+// Create 同时写入订单与明细（依赖 GORM 关联，事务由上层控制）。
+func (r *orderRepository) Create(ctx context.Context, order *model.Order) error {
+	return database.From(ctx, r.db).Create(order).Error
+}
+
+func (r *orderRepository) GetByUserAndID(ctx context.Context, userID, id uint64) (*model.Order, error) {
+	var order model.Order
+	if err := database.From(ctx, r.db).
+		Preload("Items").
+		Where("id = ? AND user_id = ?", id, userID).
+		First(&order).Error; err != nil {
+		return nil, err
+	}
+	return &order, nil
+}
+
+// GetByID 按主键查询订单（含明细），供 MQ 消费者等系统侧使用。
+func (r *orderRepository) GetByID(ctx context.Context, id uint64) (*model.Order, error) {
+	var order model.Order
+	if err := database.From(ctx, r.db).
+		Preload("Items").
+		Where("id = ?", id).
+		First(&order).Error; err != nil {
+		return nil, err
+	}
+	return &order, nil
+}
+
+func (r *orderRepository) ListByUser(ctx context.Context, userID uint64, status *int8, offset, limit int) ([]model.Order, int64, error) {
+	build := func() *gorm.DB {
+		query := database.From(ctx, r.db).Model(&model.Order{}).Where("user_id = ?", userID)
+		if status != nil {
+			query = query.Where("status = ?", *status)
+		}
+		return query
+	}
+
+	var total int64
+	if err := build().Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	var list []model.Order
+	if err := build().
+		Order("id DESC").
+		Offset(offset).
+		Limit(limit).
+		Find(&list).Error; err != nil {
+		return nil, 0, err
+	}
+	return list, total, nil
+}
+
+// UpdateStatusCAS 状态机更新：只有当前状态为 from 时才会改成 to。
+func (r *orderRepository) UpdateStatusCAS(ctx context.Context, userID, id uint64, from, to int8) (int64, error) {
+	result := database.From(ctx, r.db).
+		Model(&model.Order{}).
+		Where("id = ? AND user_id = ? AND status = ?", id, userID, from).
+		Update("status", to)
+	return result.RowsAffected, result.Error
+}
+
+// MarkPaid 支付：只有待支付订单能被改成已支付，同时写入支付时间。
+func (r *orderRepository) MarkPaid(ctx context.Context, userID, id uint64, paidAt time.Time) (int64, error) {
+	result := database.From(ctx, r.db).
+		Model(&model.Order{}).
+		Where("id = ? AND user_id = ? AND status = ?", id, userID, model.OrderStatusPending).
+		Updates(map[string]any{
+			"status":  model.OrderStatusPaid,
+			"paid_at": paidAt,
+		})
+	return result.RowsAffected, result.Error
+}
+
+// ListExpiredPending 查询创建时间早于 before 的待支付订单，带明细，按 id 升序。
+// 走 idx_status_created 索引；limit 控制单轮扫描量，避免深分页和长事务。
+func (r *orderRepository) ListExpiredPending(ctx context.Context, before time.Time, limit int) ([]model.Order, error) {
+	var list []model.Order
+	err := database.From(ctx, r.db).
+		Preload("Items").
+		Where("status = ? AND created_at < ?", model.OrderStatusPending, before).
+		Order("id ASC").
+		Limit(limit).
+		Find(&list).Error
+	if err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// CancelIfPending 系统取消：只对仍处于待支付的订单生效，不校验归属。
+// 返回 0 表示订单已被支付或已被取消，调用方应跳过库存释放。
+func (r *orderRepository) CancelIfPending(ctx context.Context, id uint64) (int64, error) {
+	result := database.From(ctx, r.db).
+		Model(&model.Order{}).
+		Where("id = ? AND status = ?", id, model.OrderStatusPending).
+		Update("status", model.OrderStatusCanceled)
+	return result.RowsAffected, result.Error
+}

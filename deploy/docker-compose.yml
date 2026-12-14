@@ -1,0 +1,124 @@
+name: mall
+
+# 两个 app 实例共用同一份环境变量配置（Redis / MySQL 都指向服务名）
+x-app-env: &app-env
+  MALL_APP_ENV: prod
+  MALL_SERVER_MODE: release
+  MALL_MYSQL_HOST: mysql
+  MALL_MYSQL_PORT: "3306"
+  MALL_MYSQL_USER: root
+  MALL_MYSQL_PASSWORD: "123456"
+  MALL_MYSQL_DATABASE: mall
+  MALL_REDIS_HOST: redis
+  MALL_REDIS_PORT: "6379"
+  # 演示用密钥，生产请改为真正的密钥管理
+  MALL_JWT_SECRET: "mall-demo-secret-key-please-change"
+  MALL_LOG_FILENAME: ""
+  # 容器内连 RocketMQ 需要把 broker.conf 的 brokerIP1 改成 host.docker.internal
+  # 并重启 broker；本地 go run 场景保持 brokerIP1=127.0.0.1
+  MALL_MQ_ENABLED: "false"
+  MALL_MQ_NAME_SERVER: namesrv:9876
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: mall-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: "123456"
+      MYSQL_DATABASE: mall
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+08:00
+    ports:
+      - "3306:3306"
+    volumes:
+      - mall-mysql-data:/var/lib/mysql
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p123456"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: mall-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - mall-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ---------------------------------------------------------------- RocketMQ
+  # 4.9.7：延迟消息用 18 个固定档位，30m 正好对应 level 16
+  namesrv:
+    image: apache/rocketmq:4.9.7
+    container_name: mall-rocketmq-namesrv
+    restart: unless-stopped
+    command: sh mqnamesrv
+    ports:
+      - "9876:9876"
+
+  broker:
+    image: apache/rocketmq:4.9.7
+    container_name: mall-rocketmq-broker
+    restart: unless-stopped
+    # 以 root 运行：命名卷 /home/rocketmq/store 首次创建是 root 属主，
+    # 用镜像默认用户会因无写权限导致 broker 启动失败（退出码 253 且无日志）
+    user: root
+    depends_on:
+      - namesrv
+    command: sh mqbroker -n namesrv:9876 -c /home/rocketmq/broker.conf
+    environment:
+      JAVA_OPT_EXT: "-Xms512m -Xmx512m -Xmn256m"
+    ports:
+      - "10911:10911"
+      - "10909:10909"
+    volumes:
+      - ./rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
+      - mall-rocketmq-store:/home/rocketmq/store
+
+  # 两个实例：验证「singleflight 只在本进程合并，跨实例靠 Redis 分布式锁」
+  app1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: mall-api-1
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment: *app-env
+    ports:
+      - "8080:8080"
+
+  app2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: mall-api-2
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment: *app-env
+    ports:
+      - "8081:8080"
+
+volumes:
+  mall-mysql-data:
+  mall-redis-data:
+  mall-rocketmq-store:

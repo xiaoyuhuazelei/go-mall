@@ -1,0 +1,157 @@
+package errs
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+)
+
+// Code 业务错误码，按段位划分：1xxxx 通用，2xxxx 用户。
+type Code int
+
+const (
+	CodeOK Code = 0
+
+	CodeInternal        Code = 10000
+	CodeInvalidParam    Code = 10001
+	CodeNotFound        Code = 10002
+	CodeUnauthorized    Code = 10003
+	CodeForbidden       Code = 10004
+	CodeTooManyRequests Code = 10005
+
+	CodeUserNotFound  Code = 20001
+	CodeUserExists    Code = 20002
+	CodePasswordWrong Code = 20003
+	CodeTokenInvalid  Code = 20004
+	CodeUserDisabled  Code = 20005
+
+	CodeCategoryNotFound    Code = 30001
+	CodeCategoryNameExists  Code = 30002
+	CodeCategoryHasChildren Code = 30003
+	CodeCategoryHasProducts Code = 30004
+	CodeProductNotFound     Code = 30005
+	CodePriceInvalid        Code = 30006
+	CodeStockInvalid        Code = 30007
+
+	CodeCartItemNotFound    Code = 40001
+	CodeCartQuantityInvalid Code = 40002
+	CodeOrderNotFound       Code = 40003
+	CodeStockNotEnough      Code = 40004
+	CodeProductOffShelf     Code = 40005
+	CodeOrderStatusInvalid  Code = 40006
+	CodeCartEmpty           Code = 40007
+)
+
+var defaultMessages = map[Code]string{
+	CodeOK:                  "ok",
+	CodeInternal:            "服务器内部错误",
+	CodeInvalidParam:        "参数错误",
+	CodeNotFound:            "资源不存在",
+	CodeUnauthorized:        "未登录或登录已过期",
+	CodeForbidden:           "无权限访问",
+	CodeTooManyRequests:     "请求过于频繁",
+	CodeUserNotFound:        "用户不存在",
+	CodeUserExists:          "用户名已存在",
+	CodePasswordWrong:       "用户名或密码错误",
+	CodeTokenInvalid:        "登录状态无效，请重新登录",
+	CodeUserDisabled:        "账号已被禁用",
+	CodeCategoryNotFound:    "分类不存在",
+	CodeCategoryNameExists:  "分类名称已存在",
+	CodeCategoryHasChildren: "该分类下存在子分类，无法删除",
+	CodeCategoryHasProducts: "该分类下存在商品，无法删除",
+	CodeProductNotFound:     "商品不存在",
+	CodePriceInvalid:        "价格格式不正确",
+	CodeStockInvalid:        "库存数量不合法",
+	CodeCartItemNotFound:    "购物车项不存在",
+	CodeCartQuantityInvalid: "购物车数量必须在 1~99 之间",
+	CodeOrderNotFound:       "订单不存在",
+	CodeStockNotEnough:      "库存不足",
+	CodeProductOffShelf:     "商品已下架",
+	CodeOrderStatusInvalid:  "订单状态不允许该操作",
+	CodeCartEmpty:           "购物车为空",
+}
+
+// DefaultMessage 返回错误码的默认文案。
+func DefaultMessage(code Code) string {
+	if msg, ok := defaultMessages[code]; ok {
+		return msg
+	}
+	return "未知错误"
+}
+
+// BizError 区分“对外文案”和“对内原因”，Err 不会返回给客户端。
+type BizError struct {
+	Code    Code
+	Message string
+	Err     error
+}
+
+func New(code Code, msg string) *BizError {
+	if msg == "" {
+		msg = DefaultMessage(code)
+	}
+	return &BizError{Code: code, Message: msg}
+}
+
+// Wrap 包装底层错误，保留原因用于日志追踪。
+func Wrap(err error, code Code, msg string) *BizError {
+	e := New(code, msg)
+	e.Err = err
+	return e
+}
+
+func (e *BizError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("code=%d msg=%s cause=%v", e.Code, e.Message, e.Err)
+	}
+	return fmt.Sprintf("code=%d msg=%s", e.Code, e.Message)
+}
+
+func (e *BizError) Unwrap() error {
+	return e.Err
+}
+
+// As 从错误链中提取 BizError。
+func As(err error) (*BizError, bool) {
+	var be *BizError
+	if errors.As(err, &be) {
+		return be, true
+	}
+	return nil, false
+}
+
+// HTTPStatus 统一维护“业务码 → HTTP 状态码”的映射。
+func HTTPStatus(code Code) int {
+	switch code {
+	case CodeInvalidParam:
+		return http.StatusBadRequest
+	case CodeUnauthorized:
+		return http.StatusUnauthorized
+	case CodeForbidden:
+		return http.StatusForbidden
+	case CodeNotFound, CodeUserNotFound:
+		return http.StatusNotFound
+	case CodeUserExists:
+		return http.StatusConflict
+	case CodeTokenInvalid:
+		return http.StatusUnauthorized
+	case CodeUserDisabled:
+		return http.StatusForbidden
+	case CodeCategoryNotFound, CodeProductNotFound:
+		return http.StatusNotFound
+	case CodeCategoryNameExists:
+		return http.StatusConflict
+	case CodeCategoryHasChildren, CodeCategoryHasProducts, CodePriceInvalid, CodeStockInvalid:
+		return http.StatusBadRequest
+	case CodeCartItemNotFound, CodeOrderNotFound:
+		return http.StatusNotFound
+	case CodeStockNotEnough, CodeProductOffShelf, CodeCartQuantityInvalid, CodeCartEmpty:
+		return http.StatusBadRequest
+	case CodeOrderStatusInvalid:
+		return http.StatusConflict
+	case CodeTooManyRequests:
+		return http.StatusTooManyRequests
+	default:
+		return http.StatusInternalServerError
+	}
+}

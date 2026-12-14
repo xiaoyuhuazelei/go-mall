@@ -1,0 +1,88 @@
+package dto
+
+import (
+	"time"
+
+	"mall/internal/model"
+	"mall/pkg/utils"
+)
+
+// CreateOrderReq 从购物车下单。
+type CreateOrderReq struct {
+	CartItemIDs     []uint64 `json:"cart_item_ids" binding:"required,min=1,max=50"`
+	ReceiverName    string   `json:"receiver_name" binding:"required,max=32"`
+	ReceiverPhone   string   `json:"receiver_phone" binding:"required,len=11,numeric"`
+	ReceiverAddress string   `json:"receiver_address" binding:"required,max=200"`
+	Remark          string   `json:"remark" binding:"max=200"`
+}
+
+// OrderListReq 订单列表查询。
+type OrderListReq struct {
+	Page   int   `form:"page"`
+	Size   int   `form:"size"`
+	Status *int8 `form:"status" binding:"omitempty,oneof=0 1 2"`
+}
+
+// OrderItemResp 订单明细。
+type OrderItemResp struct {
+	ProductID   uint64 `json:"product_id"`
+	ProductName string `json:"product_name"`
+	Price       string `json:"price"`
+	Quantity    int    `json:"quantity"`
+	Amount      string `json:"amount"`
+}
+
+// OrderResp 订单响应。
+type OrderResp struct {
+	ID              uint64          `json:"id"`
+	OrderNo         string          `json:"order_no"`
+	TotalAmount     string          `json:"total_amount"`
+	Status          int8            `json:"status"`
+	StatusText      string          `json:"status_text"`
+	ReceiverName    string          `json:"receiver_name"`
+	ReceiverPhone   string          `json:"receiver_phone"`
+	ReceiverAddress string          `json:"receiver_address"`
+	Remark          string          `json:"remark"`
+	PaidAt          *time.Time      `json:"paid_at,omitempty"`
+	Items           []OrderItemResp `json:"items,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
+}
+
+func NewOrderResp(order *model.Order) OrderResp {
+	if order == nil {
+		return OrderResp{}
+	}
+	items := make([]OrderItemResp, 0, len(order.Items))
+	for i := range order.Items {
+		item := order.Items[i]
+		items = append(items, OrderItemResp{
+			ProductID:   item.ProductID,
+			ProductName: item.ProductName,
+			Price:       utils.FormatPrice(item.Price),
+			Quantity:    item.Quantity,
+			Amount:      utils.FormatPrice(item.Amount),
+		})
+	}
+	return OrderResp{
+		ID:              order.ID,
+		OrderNo:         order.OrderNo,
+		TotalAmount:     utils.FormatPrice(order.TotalAmount),
+		Status:          order.Status,
+		StatusText:      model.OrderStatusText(order.Status),
+		ReceiverName:    order.ReceiverName,
+		ReceiverPhone:   order.ReceiverPhone,
+		ReceiverAddress: order.ReceiverAddress,
+		Remark:          order.Remark,
+		PaidAt:          order.PaidAt,
+		Items:           items,
+		CreatedAt:       order.CreatedAt,
+	}
+}
+
+func NewOrderRespList(list []model.Order) []OrderResp {
+	out := make([]OrderResp, 0, len(list))
+	for i := range list {
+		out = append(out, NewOrderResp(&list[i]))
+	}
+	return out
+}

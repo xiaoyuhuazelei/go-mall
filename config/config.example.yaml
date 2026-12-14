@@ -1,0 +1,79 @@
+app:
+  name: mall
+  env: dev # dev / test / prod
+
+server:
+  addr: ":8080"
+  mode: debug # debug / release / test
+  read_timeout: 10s
+  write_timeout: 10s
+  shutdown_timeout: 10s
+
+metrics:
+  enabled: true # Prometheus 指标；关闭后 /metrics 不注册，埋点空操作
+  path: /metrics
+
+log:
+  level: debug # debug / info / warn / error
+  filename: logs/app.log
+  max_size: 100 # 单个日志文件最大 MB
+  max_age: 7 # 保留天数
+  max_backups: 10 # 最多保留文件数
+  compress: true
+  console: true # 同时输出到控制台
+
+mysql:
+  host: 127.0.0.1
+  port: 3306
+  user: root
+  password: "123456"
+  database: mall
+  charset: utf8mb4
+  max_idle_conns: 10
+  max_open_conns: 100
+  conn_max_lifetime: 30m
+  log_level: warn # silent / error / warn / info
+
+# 登录模块启用后再用，当前骨架不读取
+jwt:
+  secret: change-me-in-prod
+  issuer: mall
+  expire: 24h
+
+redis:
+  host: 127.0.0.1
+  port: 6379
+  password: ""
+  db: 0
+  pool_size: 20
+  dial_timeout: 3s
+  key_prefix: mall
+  product_ttl: 60s # 商品详情缓存
+  null_ttl: 30s # 空值标记，防穿透
+  lock_ttl: 5s # 分布式锁租期；后台刷新超时按它的 2/3 计算，必须明显大于刷新耗时
+  stale_retention: 5m # 逻辑过期后 key 的物理保留时间（兜底回收，不小于逻辑 TTL）
+  list_ttl: 30s # 商品列表缓存；列表变化更频繁，TTL 比详情短
+  jitter_ratio: 5 # 抖动上限 = 逻辑 TTL / 该值，0 表示不抖动（演示/压测可设 0）
+  breaker_threshold: 3 # 连续失败多少次后熔断
+  breaker_cooldown: 30s # 熔断后多久进入半开探测
+
+order:
+  timeout: 30m # 待支付超时，超时自动取消并释放锁定库存
+  scan_interval: 5m # MQ 正常时的兜底扫描频率
+  scan_interval_degraded: 10s # MQ 投递失败/未启用时自动切到该频率
+  scan_batch: 200 # 每轮最多扫描多少张订单
+
+mq:
+  enabled: true # 本地没有 RocketMQ 时设为 false，程序自动只走扫表
+  name_server: 127.0.0.1:9876
+  producer_group: mall-producer
+  consumer_group: mall-order-timeout
+  topic: mall_order_timeout
+  delay_level: 0 # 0 表示按 order.timeout 自动映射（30m → 16 档）
+  log_level: warn # RocketMQ SDK 自身日志级别；warn 可屏蔽心跳类 info 刷屏
+
+stock:
+  enabled: true # Redis 准入闸门；关闭后退回纯 MySQL 条件更新
+  reserve_ttl: 0s # 0 表示自动取 order.timeout + 10m
+  reconcile_interval: 1m # 对账间隔，按 id 游标轮转
+  reconcile_batch: 500 # 每轮处理多少商品

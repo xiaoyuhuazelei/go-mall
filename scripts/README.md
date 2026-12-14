@@ -1,0 +1,244 @@
+# 脚本使用说明
+
+本目录是接口测试脚本（TypeScript + ts-node），**兼容 Node 14**。
+
+## 环境要求
+
+| 项 | 要求 |
+| --- | --- |
+| Node | ≥ 14（当前验证版本 v14.21.3） |
+| 依赖 | 首次使用需 `npm install`（ts-node / typescript / @types/node） |
+| MySQL | `mall-mysql` 容器在运行（`docker compose -f deploy/docker-compose.yml up -d`） |
+| Redis | `mall-redis` 容器在运行；缓存断言依赖它，未启动时 `X-Cache` 恒为 MISS 会导致失败 |
+| 服务 | 商城服务已启动，默认 `http://127.0.0.1:8080` |
+
+---
+
+## 一、完整命令（按顺序复制）
+
+```powershell
+# ① 启动服务（另开一个终端窗口，保持运行）
+go run ./cmd/api -config config/config.yaml
+
+# ② 进入脚本目录并安装依赖（只需执行一次）
+cd scripts
+npm install
+
+# ③ 建表：启动容器 + 按序导入 deploy/sql/*.sql（幂等，可重复执行）
+npx ts-node --transpile-only db-init.ts
+
+# ④ 冒烟测试：注册→登录→鉴权→分类→商品→缓存→上下架→购物车→下单→取消→支付→清理
+npx ts-node --transpile-only smoke.ts
+```
+
+期望最后一行输出：
+
+```text
+全部通过：N 项检查
+```
+
+> N 随脚本演进变化，当前 69 项。
+
+---
+
+## 二、常用变体
+
+```powershell
+# 服务不在默认地址
+npx ts-node --transpile-only smoke.ts --base-url http://127.0.0.1:9090
+
+# 指定测试账号密码（默认 123456）
+npx ts-node --transpile-only smoke.ts --password 123456
+
+# 跑完保留测试数据，方便切到数据库里看
+npx ts-node --transpile-only smoke.ts --keep-data
+
+# 指定容器名 / root 密码
+npx ts-node --transpile-only db-init.ts --container mall-mysql --root-password 123456
+```
+
+## 三、npm script 简写
+
+```powershell
+cd scripts
+npm run db:init      # 等价于 npx ts-node --transpile-only db-init.ts
+npm run smoke        # 等价于 npx ts-node --transpile-only smoke.ts
+npm run mq-test      # 等价于 npx ts-node --transpile-only mq-test.ts
+npm run reset -- --yes   # 清库（数据库 + Redis + RocketMQ）
+npm run typecheck    # tsc --noEmit，做完整类型检查
+```
+
+---
+
+## 四、退出码
+
+| 码 | 含义 | 处理 |
+| --- | --- | --- |
+| 0 | 全部断言通过 | — |
+| 1 | 有 FAIL 断言 | 看红色失败项与响应体 |
+| 2 | 服务不可用（smoke）/ 没装 docker（db-init） | 先启动服务或 Docker Desktop |
+
+## 五、常见问题
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `服务不可用`（exit 2） | Go 服务没启动 | 跑第 ① 步 |
+| 创建分类返回 500 | `categories` 表不存在 | 跑第 ③ 步 |
+| `Unknown file extension ".ts"` 之类 | 直接用了 `node xxx.ts` | 改用 `npx ts-node --transpile-only xxx.ts` |
+| 类型报错（TSxxxx） | @types 版本差异 | 用 `--transpile-only` 跳过；或 `npm run typecheck` 定位 |
+| `EADDRINUSE :8080` | 旧进程占用端口 | `netstat -ano \| findstr :8080` 找到 PID 后 `taskkill /PID <pid> /F` |
+| docker 报错 | Docker Desktop 未启动 | 启动后重跑第 ③ 步 |
+
+> 若本目录下还残留 `db-init.ps1` / `smoke.ps1`（旧 PowerShell 版本），可直接删除，现以 `.ts` 为准。
+
+---
+
+## 六、并发压测（验证防超卖）
+
+```powershell
+# 默认：10 个并发用户抢 5 件库存
+npx ts-node --transpile-only load.ts
+
+# 自定义：20 个并发抢 5 件
+npx ts-node --transpile-only load.ts --concurrency 20 --stock 5
+
+# 或者
+npm run load
+```
+
+脚本会：建分类 → 建商品（指定库存）→ 上架 → 注册 N 个买家并各自加购 1 件 →
+**N 个请求同时下单** → 断言：
+
+- 成功数 = `min(并发数, 库存)`
+- 最终库存 = 初始库存 − 成功数
+- 库存没有被扣成负数（未超卖）
+- 没有非预期错误
+
+期望输出：
+
+```text
+== 结果
+   耗时:         87 ms
+   成功下单:     5
+   库存不足:     5
+   其他失败:     0
+   最终库存:     0
+   PASS 成功数应等于 min(并发, 库存) = 5
+   PASS 最终库存应等于 初始库存 - 成功数 = 0
+   PASS 库存没有被扣成负数（未超卖）
+   PASS 没有出现非预期错误
+
+压测通过：库存一致，未发生超卖
+```
+
+> 这个结论来自 `UPDATE products SET stock = stock - ?, locked_stock = locked_stock + ? WHERE stock >= ?` 的单条原子更新，
+> 不是「先查再改」。如果改成先 SELECT 再 UPDATE，把 `--concurrency` 调到 20 就能稳定复现负库存。
+
+---
+
+## 七、订单超时取消测试（RocketMQ 延迟消息 + 扫表兜底）
+
+必须先把 `config/config.yaml` 的 `order.timeout` 调成 `1m` 并重启服务，否则默认 30 分钟等不起。
+
+```powershell
+npx ts-node --transpile-only mq-test.ts
+# 或者
+npm run mq-test
+```
+
+完整跑一遍约 **2.5 分钟**（超时取消 ~65s + 支付场景再等 ~75s）。想快一点：
+
+```powershell
+# 跳过「支付后不被误取消」场景，只测超时取消（约 70 秒）
+npx ts-node --transpile-only mq-test.ts --skip-pay
+
+# 指定商品 / 自定义预期耗时
+npx ts-node --transpile-only mq-test.ts --product-id 1 --expect 65 --max-wait 180
+```
+
+脚本断言：
+
+| 阶段 | 断言 |
+|---|---|
+| 下单 | 订单 `status=0`；`stock` 减少 2；`sales` 不变 |
+| 超时 | 订单变 `status=2`；耗时落在 `0.7×expect ~ max-wait`；`stock` 恢复；`sales` 仍不变 |
+| 幂等 | 再次取消返回 `409 / 40006`；库存没有被重复加回 |
+| 支付 | 立即支付后 `status=1`；等过一个超时周期仍是 `status=1`；`sales +1`、`stock` 不恢复 |
+
+期望输出（节选）：
+
+```text
+== 4. 等待自动取消（预期约 65s）
+  PASS  订单被自动取消（status=2）
+  PASS  取消耗时在合理区间（62.4s）
+  PASS  库存已恢复
+== 5. 重复取消不会重复加库存
+  PASS  再次取消被拒绝 [HTTP 409 / code 40006]
+===
+检查 17 项，失败 0 项：超时取消链路正常
+```
+
+失败时的排查方向见脚本结尾打印的提示：订单不取消先看启动日志里有没有「订单超时扫描已启动」；
+出现「发送订单超时消息失败」说明 RocketMQ 没起来，此时走扫表兜底，取消会晚 10 秒左右但不应失败。
+
+---
+
+## 八、清库（数据库 + Redis + RocketMQ）
+
+不可撤销操作，默认只打印计划，**必须加 `--yes` 才执行**：
+
+```powershell
+cd scripts
+npx ts-node --transpile-only reset.ts          # 只看计划，不执行
+npx ts-node --transpile-only reset.ts --yes    # 真正清库
+
+# 或者
+npm run reset -- --yes
+```
+
+清什么：
+
+| 目标 | 动作 |
+| --- | --- |
+| MySQL | 按 `order_items → orders → cart_items → products → categories → users` 顺序 `TRUNCATE`（`--keep-users` 保留用户） |
+| Redis | `SCAN` + `UNLINK` 删除 `mall:*`；`--flush-redis` 改为整库 `FLUSHDB` |
+| RocketMQ | 删除业务 topic、`%RETRY%` 重试 topic、消费组 → 重建 topic → 位点重置到当前时间 |
+
+常用参数：
+
+| 参数 | 作用 |
+| --- | --- |
+| `--yes` | 确认执行（不加只打印计划） |
+| `--keep-users` | 保留用户表，只清商品/购物车/订单 |
+| `--flush-redis` | Redis 整库 flush，而不是只删 `mall:*` |
+| `--skip-redis` / `--skip-mq` / `--skip-mysql` | 跳过对应组件 |
+| `--mysql-container` / `--redis-container` / `--broker-container` | 容器名，默认 `mall-mysql` / `mall-redis` / `mall-rocketmq-broker` |
+| `--namesrv` | 默认 `namesrv:9876`（broker 容器内可达的地址） |
+| `--topic` / `--group` / `--key-prefix` | 默认与 `config.yaml` 一致 |
+
+执行后：
+
+```text
+=== 完成
+  表:     6
+  Redis:  37
+  MQ:     5 条命令成功
+```
+
+注意：
+
+1. **服务不用停**。清完后 Redis 里没有库存门槛 key，前几笔下单会 fail-open 直连 MySQL，对账任务会在一分钟内重新预热；
+2. 已调度但**未到期**的延迟消息无法通过删 topic 清掉（它们在 `SCHEDULE_TOPIC_XXXX`），到点后对应订单已不存在，消费者直接确认忽略，不会报错；
+3. 只在本地开发/演示环境使用，不要指向线上库。
+
+MQ 部分全部失败时，脚本会打印完整报错和排查命令。先确认 `mqadmin` 是否存在：
+
+```powershell
+docker exec mall-rocketmq-broker sh -c "command -v mqadmin; ls /home/rocketmq/rocketmq-4.9.7/bin/mqadmin"
+```
+
+存在但执行报错，就手动跑一条看真实输出（RocketMQ 的错误有时打在 stdout 而不是 stderr）：
+
+```powershell
+docker exec mall-rocketmq-broker sh -c "mqadmin deleteTopic -n namesrv:9876 -c DefaultCluster -t mall_order_timeout; echo EXIT=$?"
+```

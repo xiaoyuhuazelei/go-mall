@@ -1,0 +1,131 @@
+package controller
+
+import (
+	"github.com/gin-gonic/gin"
+
+	"mall/internal/dto"
+	"mall/internal/service"
+	"mall/pkg/ctxdata"
+	"mall/pkg/errs"
+	"mall/pkg/response"
+)
+
+// OrderController 订单接口，全部需要登录。
+type OrderController struct {
+	orders *service.OrderService
+}
+
+func NewOrderController(orders *service.OrderService) *OrderController {
+	return &OrderController{orders: orders}
+}
+
+// Create POST /api/v1/orders
+func (ctl *OrderController) Create(c *gin.Context) {
+	userID, ok := ctxdata.UserID(c)
+	if !ok {
+		response.Fail(c, errs.New(errs.CodeUnauthorized, ""))
+		return
+	}
+
+	var req dto.CreateOrderReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "参数校验失败"))
+		return
+	}
+
+	order, err := ctl.orders.Create(c.Request.Context(), userID, req)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, dto.NewOrderResp(order))
+}
+
+// List GET /api/v1/orders
+func (ctl *OrderController) List(c *gin.Context) {
+	userID, ok := ctxdata.UserID(c)
+	if !ok {
+		response.Fail(c, errs.New(errs.CodeUnauthorized, ""))
+		return
+	}
+
+	var req dto.OrderListReq
+	if err := c.ShouldBindQuery(&req); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "查询参数非法"))
+		return
+	}
+
+	page := dto.PageReq{Page: req.Page, Size: req.Size}
+	page.Normalize()
+
+	list, total, err := ctl.orders.List(c.Request.Context(), userID, req)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.Page(c, dto.NewOrderRespList(list), total, page.Page, page.Size)
+}
+
+// Get GET /api/v1/orders/:id
+func (ctl *OrderController) Get(c *gin.Context) {
+	userID, ok := ctxdata.UserID(c)
+	if !ok {
+		response.Fail(c, errs.New(errs.CodeUnauthorized, ""))
+		return
+	}
+
+	var uri dto.IDReq
+	if err := c.ShouldBindUri(&uri); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "订单 ID 非法"))
+		return
+	}
+
+	order, err := ctl.orders.Get(c.Request.Context(), userID, uri.ID)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, dto.NewOrderResp(order))
+}
+
+// Cancel POST /api/v1/orders/:id/cancel
+func (ctl *OrderController) Cancel(c *gin.Context) {
+	userID, ok := ctxdata.UserID(c)
+	if !ok {
+		response.Fail(c, errs.New(errs.CodeUnauthorized, ""))
+		return
+	}
+
+	var uri dto.IDReq
+	if err := c.ShouldBindUri(&uri); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "订单 ID 非法"))
+		return
+	}
+
+	if err := ctl.orders.Cancel(c.Request.Context(), userID, uri.ID); err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, nil)
+}
+
+// Pay POST /api/v1/orders/:id/pay
+func (ctl *OrderController) Pay(c *gin.Context) {
+	userID, ok := ctxdata.UserID(c)
+	if !ok {
+		response.Fail(c, errs.New(errs.CodeUnauthorized, ""))
+		return
+	}
+
+	var uri dto.IDReq
+	if err := c.ShouldBindUri(&uri); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "订单 ID 非法"))
+		return
+	}
+
+	if err := ctl.orders.Pay(c.Request.Context(), userID, uri.ID); err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, nil)
+}
