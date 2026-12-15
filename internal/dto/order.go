@@ -9,9 +9,11 @@ import (
 
 // CreateOrderReq 从购物车下单。
 // 传 address_id 时用地址簿快照填充收货信息并忽略 receiver_*；不传时沿用原来的三个收货字段。
+// user_coupon_id 可选：传了会在订单事务内核销用户优惠券。
 type CreateOrderReq struct {
 	CartItemIDs     []uint64 `json:"cart_item_ids" binding:"required,min=1,max=50"`
 	AddressID       *uint64  `json:"address_id"`
+	UserCouponID    *uint64  `json:"user_coupon_id"`
 	ReceiverName    string   `json:"receiver_name" binding:"omitempty,max=32"`
 	ReceiverPhone   string   `json:"receiver_phone" binding:"omitempty,len=11,numeric"`
 	ReceiverAddress string   `json:"receiver_address" binding:"omitempty,max=200"`
@@ -58,6 +60,9 @@ type OrderResp struct {
 	OrderNo         string          `json:"order_no"`
 	UserID          uint64          `json:"user_id"`
 	TotalAmount     string          `json:"total_amount"`
+	OriginalAmount  string          `json:"original_amount"`
+	DiscountAmount  string          `json:"discount_amount"`
+	CouponTitle     string          `json:"coupon_title"`
 	Status          int8            `json:"status"`
 	StatusText      string          `json:"status_text"`
 	ReceiverName    string          `json:"receiver_name"`
@@ -89,6 +94,9 @@ func NewOrderResp(order *model.Order) OrderResp {
 		OrderNo:         order.OrderNo,
 		UserID:          order.UserID,
 		TotalAmount:     utils.FormatPrice(order.TotalAmount),
+		OriginalAmount:  utils.FormatPrice(order.OriginalAmount),
+		DiscountAmount:  utils.FormatPrice(order.DiscountAmount),
+		CouponTitle:     order.CouponTitle,
 		Status:          order.Status,
 		StatusText:      model.OrderStatusText(order.Status),
 		ReceiverName:    order.ReceiverName,

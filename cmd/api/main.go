@@ -177,6 +177,7 @@ func run() error {
 	cartRepo := repository.NewCartRepository(db)
 	orderRepo := repository.NewOrderRepository(db)
 	addressRepo := repository.NewAddressRepository(db)
+	couponRepo := repository.NewCouponRepository(db)
 
 	// RocketMQ 生产者：只做加速，启动失败不阻塞，订单超时自动降级为扫表
 	// 先把 SDK 自身日志调到 warn，否则会持续刷 "update offset to broker success"
@@ -208,7 +209,7 @@ func run() error {
 			zap.Duration("lock_ttl", cfg.Order.IdempotencyLockTTL),
 		)
 	}
-	orderSvc := service.NewOrderService(db, orderRepo, cartRepo, productRepo, addressRepo, service.OrderServiceConfig{
+	orderSvc := service.NewOrderService(db, orderRepo, cartRepo, productRepo, addressRepo, couponRepo, service.OrderServiceConfig{
 		Cache:   cacheClient,
 		MQ:      orderProducer,
 		Gate:    gate,
@@ -219,6 +220,9 @@ func run() error {
 
 	addressSvc := service.NewAddressService(db, addressRepo)
 	addressCtl := controller.NewAddressController(addressSvc)
+
+	couponSvc := service.NewCouponService(db, couponRepo)
+	couponCtl := controller.NewCouponController(couponSvc)
 
 	cartCtl := controller.NewCartController(cartSvc)
 	orderCtl := controller.NewOrderController(orderSvc)
@@ -301,6 +305,7 @@ func run() error {
 		Cart:       cartCtl,
 		Orders:     orderCtl,
 		Addresses:  addressCtl,
+		Coupons:    couponCtl,
 		Dashboard:  dashboardCtl,
 	}, tokenManager, router.Options{
 		Metrics:        metricsReg,

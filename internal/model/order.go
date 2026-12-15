@@ -36,6 +36,7 @@ func IsPaidStatus(status int8) bool {
 }
 
 // Order 订单主表。
+// OriginalAmount 是优惠前商品小计，DiscountAmount 是优惠金额，TotalAmount 始终是实付金额。
 type Order struct {
 	ID      uint64 `gorm:"column:id;primaryKey;autoIncrement"`
 	OrderNo string `gorm:"column:order_no;type:varchar(32);not null;uniqueIndex:uk_order_no"`
@@ -45,6 +46,10 @@ type Order struct {
 	// 否则空串会互相冲突，老客户端第二单就下不了。
 	IdempotencyKey  *string    `gorm:"column:idempotency_key;type:varchar(64);uniqueIndex:uk_user_idem,priority:2"`
 	TotalAmount     int64      `gorm:"column:total_amount;not null;default:0"`
+	OriginalAmount  int64      `gorm:"column:original_amount;not null;default:0"`
+	DiscountAmount  int64      `gorm:"column:discount_amount;not null;default:0"`
+	UserCouponID    *uint64    `gorm:"column:user_coupon_id"`
+	CouponTitle     string     `gorm:"column:coupon_title;type:varchar(64);not null;default:''"`
 	Status          int8       `gorm:"column:status;not null;default:0"`
 	ReceiverName    string     `gorm:"column:receiver_name;type:varchar(32);not null"`
 	ReceiverPhone   string     `gorm:"column:receiver_phone;type:varchar(20);not null"`

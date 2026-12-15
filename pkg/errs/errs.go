@@ -46,6 +46,13 @@ const (
 	CodeRequestInFlight Code = 40008
 	// CodeAddressNotFound 收货地址不存在或不属于当前用户（不暴露地址是否存在）
 	CodeAddressNotFound Code = 40009
+	// 优惠券：40010 不存在/不属于当前用户、40011 已领完、40012 重复领取、
+	// 40013 状态/时间不可用、40014 未达使用门槛
+	CodeCouponNotFound       Code = 40010
+	CodeCouponSoldOut        Code = 40011
+	CodeCouponAlreadyClaimed Code = 40012
+	CodeCouponUnavailable    Code = 40013
+	CodeCouponNotApplicable  Code = 40014
 
 	// 5xxxx 支付回调
 	CodePaySignInvalid    Code = 50001
@@ -84,6 +91,11 @@ var defaultMessages = map[Code]string{
 	CodeCartEmpty:             "购物车为空",
 	CodeRequestInFlight:       "请求处理中，请稍后重试",
 	CodeAddressNotFound:       "收货地址不存在",
+	CodeCouponNotFound:        "优惠券不存在",
+	CodeCouponSoldOut:         "优惠券已领完",
+	CodeCouponAlreadyClaimed:  "已领取过该优惠券",
+	CodeCouponUnavailable:     "优惠券不可用",
+	CodeCouponNotApplicable:   "未达到优惠券使用门槛",
 }
 
 // DefaultMessage 返回错误码的默认文案。
@@ -158,12 +170,14 @@ func HTTPStatus(code Code) int {
 		return http.StatusConflict
 	case CodeCategoryHasChildren, CodeCategoryHasProducts, CodePriceInvalid, CodeStockInvalid, CodeCategoryDepthExceeded:
 		return http.StatusBadRequest
-	case CodeCartItemNotFound, CodeOrderNotFound, CodeAddressNotFound:
+	case CodeCartItemNotFound, CodeOrderNotFound, CodeAddressNotFound, CodeCouponNotFound:
 		return http.StatusNotFound
 	case CodeStockNotEnough, CodeProductOffShelf, CodeCartQuantityInvalid, CodeCartEmpty:
 		return http.StatusBadRequest
-	case CodeOrderStatusInvalid, CodeRequestInFlight:
+	case CodeOrderStatusInvalid, CodeRequestInFlight, CodeCouponSoldOut, CodeCouponAlreadyClaimed:
 		return http.StatusConflict
+	case CodeCouponUnavailable, CodeCouponNotApplicable:
+		return http.StatusBadRequest
 	case CodePaySignInvalid:
 		return http.StatusUnauthorized
 	case CodePayAmountMismatch:

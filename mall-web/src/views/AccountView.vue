@@ -175,6 +175,10 @@ onMounted(() => {
               <AppIcon name="map-pin" :size="15" />
               收货地址
             </RouterLink>
+            <RouterLink :to="{ name: 'coupons' }" class="btn btn--ghost btn--sm">
+              <AppIcon name="coupon" :size="15" />
+              优惠券
+            </RouterLink>
             <button type="button" class="account-logout" @click="logout">
               <AppIcon name="logout" :size="16" />
               退出登录

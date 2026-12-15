@@ -41,6 +41,12 @@ const router = createRouter({
           meta: { title: '订单管理', group: '交易中心' },
         },
         {
+          path: 'coupons',
+          name: 'coupons',
+          component: () => import('@/views/CouponsView.vue'),
+          meta: { title: '优惠券管理', group: '交易中心' },
+        },
+        {
           path: 'users',
           name: 'users',
           component: () => import('@/views/UsersView.vue'),

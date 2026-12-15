@@ -202,7 +202,7 @@ onMounted(() => {
           </template>
         </el-table-column>
 
-        <el-table-column label="订单金额" width="125">
+        <el-table-column label="实付金额" width="125">
           <template #default="{ row }">
             <span class="mall-money">{{ formatPrice(row.total_amount) }}</span>
           </template>
@@ -267,9 +267,14 @@ onMounted(() => {
           </div>
 
           <div class="amount-card">
-            <span>订单金额</span>
+            <span>实付金额</span>
             <strong>{{ formatPrice(detail.total_amount) }}</strong>
-            <small>共 {{ itemCount }} 件商品</small>
+            <small>
+              共 {{ itemCount }} 件商品<template v-if="Number(detail.discount_amount) > 0">
+                · 商品合计 {{ formatPrice(detail.original_amount) }} · 优惠券
+                -{{ formatPrice(detail.discount_amount) }}{{ detail.coupon_title ? '（' + detail.coupon_title + '）' : '' }}
+              </template>
+            </small>
           </div>
 
           <el-descriptions :column="1" border size="small" class="detail-desc">
@@ -278,6 +283,9 @@ onMounted(() => {
             <el-descriptions-item label="联系电话">{{ detail.receiver_phone }}</el-descriptions-item>
             <el-descriptions-item label="收货地址">{{ detail.receiver_address }}</el-descriptions-item>
             <el-descriptions-item label="买家备注">{{ detail.remark || '无' }}</el-descriptions-item>
+            <el-descriptions-item v-if="detail.coupon_title" label="使用优惠券">
+              {{ detail.coupon_title }}（-{{ formatPrice(detail.discount_amount) }}）
+            </el-descriptions-item>
             <el-descriptions-item label="下单时间">
               {{ formatDateTime(detail.created_at) }}
             </el-descriptions-item>
@@ -312,7 +320,7 @@ onMounted(() => {
           </el-table>
 
           <div class="detail-total">
-            <span>订单合计</span>
+            <span>实付合计</span>
             <strong>{{ formatPrice(detail.total_amount) }}</strong>
           </div>
 

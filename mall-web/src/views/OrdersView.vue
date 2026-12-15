@@ -233,8 +233,12 @@ watch(
                 <p class="order-card__address">{{ order.receiver_address }}</p>
               </div>
               <div class="order-card__amount">
-                <span>订单金额</span>
+                <span>实付金额</span>
                 <strong>{{ formatPrice(order.total_amount) }}</strong>
+                <small v-if="Number(order.discount_amount) > 0">
+                  商品合计 {{ formatPrice(order.original_amount) }} · 已优惠
+                  {{ formatPrice(order.discount_amount) }}
+                </small>
               </div>
             </div>
 
@@ -426,6 +430,15 @@ watch(
   font-size: 1.45rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+.order-card__amount small {
+  display: block;
+  margin-top: 0.2rem;
+  color: var(--ink-3);
+  font-size: 0.62rem;
+  line-height: 1.5;
+  white-space: normal;
 }
 
 .order-card__actions {

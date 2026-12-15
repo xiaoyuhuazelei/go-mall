@@ -38,6 +38,7 @@ type OrderService struct {
 	carts     repository.CartRepository
 	products  repository.ProductRepository
 	addresses repository.AddressRepository
+	coupons   repository.CouponRepository
 	cache     *cache.Client
 	// 库存闸门：Redis 原子占位，只做削峰；nil 表示未启用
 	gate *stock.Gate
@@ -70,6 +71,7 @@ func NewOrderService(
 	carts repository.CartRepository,
 	products repository.ProductRepository,
 	addresses repository.AddressRepository,
+	coupons repository.CouponRepository,
 	cfg OrderServiceConfig,
 ) *OrderService {
 	s := &OrderService{
@@ -78,6 +80,7 @@ func NewOrderService(
 		carts:     carts,
 		products:  products,
 		addresses: addresses,
+		coupons:   coupons,
 		cache:     cfg.Cache,
 		gate:      cfg.Gate,
 		mq:        cfg.MQ,
@@ -262,6 +265,63 @@ func (s *OrderService) resolveReceiver(ctx context.Context, userID uint64, req *
 	return nil
 }
 
+// appliedCoupon 下单时确定使用的优惠券快照。
+type appliedCoupon struct {
+	id       uint64
+	title    string
+	discount int64
+}
+
+// resolveCoupon 校验用户券并计算优惠：
+//   - 必须属于当前用户、未使用、在有效期内，且订单商品小计达到门槛；
+//   - 停发只影响领取，不影响已领取的券使用；
+//   - 优惠不超过商品小计（管理端已要求门槛 > 优惠金额，这里是防御性兜底）。
+// 真正把券标记为已使用是在订单插入之后，由同一事务内的 CAS UPDATE 完成。
+func (s *OrderService) resolveCoupon(
+	ctx context.Context,
+	userID uint64,
+	userCouponID *uint64,
+	subtotal int64,
+	now time.Time,
+) (*appliedCoupon, error) {
+	if userCouponID == nil {
+		return nil, nil
+	}
+
+	userCoupon, err := s.coupons.GetUserCoupon(ctx, userID, *userCouponID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errs.New(errs.CodeCouponNotFound, "")
+		}
+		return nil, errs.Wrap(err, errs.CodeInternal, "查询优惠券失败")
+	}
+	if userCoupon.Status != model.UserCouponStatusUnused {
+		return nil, errs.New(errs.CodeCouponUnavailable, "优惠券已使用")
+	}
+	if userCoupon.Coupon == nil {
+		return nil, errs.New(errs.CodeCouponNotFound, "")
+	}
+	if now.Before(userCoupon.Coupon.StartAt) {
+		return nil, errs.New(errs.CodeCouponUnavailable, "优惠券尚未开始使用")
+	}
+	if now.After(userCoupon.Coupon.EndAt) {
+		return nil, errs.New(errs.CodeCouponUnavailable, "优惠券已过期")
+	}
+	if subtotal < userCoupon.Coupon.MinOrderAmount {
+		return nil, errs.New(errs.CodeCouponNotApplicable, "")
+	}
+
+	discount := userCoupon.Coupon.Amount
+	if discount > subtotal {
+		discount = subtotal
+	}
+	return &appliedCoupon{
+		id:       userCoupon.ID,
+		title:    userCoupon.Coupon.Title,
+		discount: discount,
+	}, nil
+}
+
 // create 实际下单流程：
 //  1. 解析收货信息（地址快照或请求字段）
 //  2. 校验购物车项归属
@@ -341,11 +401,30 @@ func (s *OrderService) create(
 			})
 		}
 
+		now := time.Now()
+		applied, err := s.resolveCoupon(txCtx, userID, req.UserCouponID, total, now)
+		if err != nil {
+			return err
+		}
+		discount := int64(0)
+		couponTitle := ""
+		var userCouponID *uint64
+		if applied != nil {
+			discount = applied.discount
+			couponTitle = applied.title
+			id := applied.id
+			userCouponID = &id
+		}
+
 		order := &model.Order{
 			OrderNo:         orderNo,
 			UserID:          userID,
 			IdempotencyKey:  idemKeyPtr(idempotencyKey),
-			TotalAmount:     total,
+			TotalAmount:     total - discount,
+			OriginalAmount:  total,
+			DiscountAmount:  discount,
+			UserCouponID:    userCouponID,
+			CouponTitle:     couponTitle,
 			Status:          model.OrderStatusPending,
 			ReceiverName:    req.ReceiverName,
 			ReceiverPhone:   req.ReceiverPhone,
@@ -355,6 +434,16 @@ func (s *OrderService) create(
 		}
 		if err := s.orders.Create(txCtx, order); err != nil {
 			return errs.Wrap(err, errs.CodeInternal, "创建订单失败")
+		}
+
+		if applied != nil {
+			affected, err := s.coupons.ConsumeUserCoupon(txCtx, userID, applied.id, order.ID, now)
+			if err != nil {
+				return errs.Wrap(err, errs.CodeInternal, "核销优惠券失败")
+			}
+			if affected == 0 {
+				return errs.New(errs.CodeCouponUnavailable, "优惠券已被使用")
+			}
 		}
 
 		if err := s.carts.DeleteByIDs(txCtx, userID, req.CartItemIDs); err != nil {
@@ -474,6 +563,10 @@ func (s *OrderService) Cancel(ctx context.Context, userID, id uint64) error {
 			return errs.New(errs.CodeOrderStatusInvalid, "")
 		}
 
+		if _, err := s.coupons.ReleaseByOrder(txCtx, order.ID); err != nil {
+			return errs.Wrap(err, errs.CodeInternal, "退回优惠券失败")
+		}
+
 		ids, err := s.releaseStock(txCtx, order)
 		if err != nil {
 			return err
@@ -509,6 +602,10 @@ func (s *OrderService) CancelExpired(ctx context.Context, order *model.Order) (b
 		}
 		if affected == 0 {
 			return errOrderStateChanged
+		}
+
+		if _, err := s.coupons.ReleaseByOrder(txCtx, order.ID); err != nil {
+			return errs.Wrap(err, errs.CodeInternal, "退回优惠券失败")
 		}
 
 		ids, err := s.releaseStock(txCtx, order)

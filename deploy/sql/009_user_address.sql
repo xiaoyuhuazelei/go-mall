@@ -1,4 +1,6 @@
 -- 用户收货地址：下单时作为快照写入 orders.receiver_*，删除地址不影响历史订单。
+USE `mall`;
+
 CREATE TABLE IF NOT EXISTS `user_addresses` (
   `id`             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
   `user_id`        BIGINT UNSIGNED NOT NULL                COMMENT '所属用户',

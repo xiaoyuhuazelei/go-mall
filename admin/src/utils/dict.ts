@@ -1,4 +1,4 @@
-import type { OrderStatus, ProductStatus, UserRole, UserStatus } from '@/types/api'
+import type { CouponStatus, OrderStatus, ProductStatus, UserRole, UserStatus } from '@/types/api'
 
 export type TagType = 'primary' | 'success' | 'info' | 'warning' | 'danger'
 
@@ -28,4 +28,9 @@ export const USER_STATUS_META: Record<UserStatus, StatusMeta> = {
 export const USER_ROLE_META: Record<UserRole, StatusMeta> = {
   0: { label: '普通用户', tag: 'info' },
   1: { label: '管理员', tag: 'primary' },
+}
+
+export const COUPON_STATUS_META: Record<CouponStatus, StatusMeta> = {
+  0: { label: '已停发', tag: 'info' },
+  1: { label: '发放中', tag: 'success' },
 }

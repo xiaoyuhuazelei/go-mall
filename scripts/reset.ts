@@ -137,7 +137,17 @@ function listTables(): string[] {
 }
 
 // 先删子表再删主表；FOREIGN_KEY_CHECKS=0 只是兜底，顺序本身已经是对的
-const DB_ORDER = ["order_items", "orders", "cart_items", "products", "categories", "users"];
+const DB_ORDER = [
+  "order_items",
+  "orders",
+  "cart_items",
+  "user_coupons",
+  "coupons",
+  "user_addresses",
+  "products",
+  "categories",
+  "users",
+];
 
 // truncateMysql 清空业务表，返回实际清理的表数量。
 function truncateMysql(): number {

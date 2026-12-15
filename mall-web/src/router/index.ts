@@ -52,6 +52,12 @@ const router = createRouter({
       meta: { title: '订单详情', requiresAuth: true },
     },
     {
+      path: '/coupons',
+      name: 'coupons',
+      component: () => import('@/views/CouponsView.vue'),
+      meta: { title: '优惠券', requiresAuth: true },
+    },
+    {
       path: '/login',
       name: 'login',
       component: () => import('@/views/LoginView.vue'),

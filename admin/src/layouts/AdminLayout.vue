@@ -11,6 +11,7 @@ import {
   Odometer,
   ShoppingBag,
   SwitchButton,
+  Ticket,
   Tickets,
   User,
   UserFilled,
@@ -120,6 +121,10 @@ onBeforeUnmount(() => {
         <el-menu-item index="/orders">
           <el-icon><Tickets /></el-icon>
           <template #title>订单管理</template>
+        </el-menu-item>
+        <el-menu-item index="/coupons">
+          <el-icon><Ticket /></el-icon>
+          <template #title>优惠券管理</template>
         </el-menu-item>
         <el-menu-item index="/users">
           <el-icon><User /></el-icon>

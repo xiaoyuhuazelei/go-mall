@@ -199,7 +199,7 @@ watch(
                   </p>
                 </div>
                 <div class="order-overview__amount">
-                  <span>订单金额</span>
+                  <span>实付金额</span>
                   <strong>{{ formatPrice(order.total_amount) }}</strong>
                 </div>
               </div>
@@ -277,9 +277,19 @@ watch(
 
               <div class="order-items__total">
                 <span>共 {{ itemCount }} 件商品</span>
-                <div>
-                  <span>合计</span>
-                  <strong>{{ formatPrice(order.total_amount) }}</strong>
+                <div class="order-total">
+                  <div class="order-total__row">
+                    <span>商品合计</span>
+                    <span>{{ formatPrice(order.original_amount) }}</span>
+                  </div>
+                  <div v-if="Number(order.discount_amount) > 0" class="order-total__row">
+                    <span>优惠券{{ order.coupon_title ? ' · ' + order.coupon_title : '' }}</span>
+                    <span class="order-total__discount">-{{ formatPrice(order.discount_amount) }}</span>
+                  </div>
+                  <div class="order-total__row order-total__row--final">
+                    <span>实付</span>
+                    <strong>{{ formatPrice(order.total_amount) }}</strong>
+                  </div>
                 </div>
               </div>
             </section>
@@ -500,7 +510,7 @@ watch(
 
 .order-items__total {
   display: flex;
-  align-items: baseline;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 1rem;
   margin-top: 1rem;
@@ -510,13 +520,39 @@ watch(
   font-size: 0.72rem;
 }
 
-.order-items__total div {
-  display: flex;
-  align-items: baseline;
-  gap: 0.7rem;
+.order-total {
+  display: grid;
+  min-width: 13rem;
+  gap: 0.35rem;
 }
 
-.order-items__total strong {
+.order-total__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.order-total__row > span:last-child {
+  white-space: nowrap;
+}
+
+.order-total__discount {
+  color: var(--green);
+}
+
+.order-total__row--final {
+  align-items: baseline;
+  margin-top: 0.25rem;
+  padding-top: 0.5rem;
+  border-top: 1px dashed var(--line);
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.order-total__row--final strong {
   color: var(--accent);
   font-family: var(--font-display);
   font-size: 1.4rem;

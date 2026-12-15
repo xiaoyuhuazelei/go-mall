@@ -4,11 +4,12 @@
  * 提交前带 Idempotency-Key；库存/下架等业务失败后刷新购物车并剔除不可结算商品。
  * 收货信息只用于本次订单，草稿存 sessionStorage，不写入用户资料。
  */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError, getErrorMessage } from '@/api/http'
 import { orderApi } from '@/api/orders'
 import { addressApi } from '@/api/addresses'
+import { couponApi } from '@/api/coupons'
 import AppIcon from '@/components/AppIcon.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import LoadingBlock from '@/components/LoadingBlock.vue'
@@ -17,7 +18,7 @@ import { loadCheckoutDraft, saveCheckoutDraft } from '@/utils/checkoutDraft'
 import { clearIdempotencyKey, getOrCreateIdempotencyKey } from '@/utils/idempotency'
 import { useCartStore } from '@/stores/cart'
 import { useToastStore } from '@/stores/toast'
-import type { Address, CartItem } from '@/types/api'
+import type { Address, CartItem, CreateOrderPayload, MyCoupon } from '@/types/api'
 import { formatPrice } from '@/utils/format'
 
 const route = useRoute()
@@ -44,6 +45,12 @@ const chosenAddress = computed(
   () => addresses.value.find((item) => item.id === selectedAddressId.value) || null,
 )
 
+// 当前用户可用的优惠券（后端已按 state=available 过滤）；不默认选券，避免改变应付金额。
+const coupons = ref<MyCoupon[]>([])
+const selectedCouponId = ref(0)
+const couponLoading = ref(false)
+const couponError = ref('')
+
 const fieldErrors = reactive({
   receiver_name: '',
   receiver_phone: '',
@@ -54,6 +61,34 @@ const selectedCount = computed(() => items.value.reduce((total, item) => total +
 const totalAmount = computed(() =>
   items.value.reduce((total, item) => total + Number(item.amount || 0), 0),
 )
+
+function couponUsable(coupon: MyCoupon): boolean {
+  return totalAmount.value >= Number(coupon.min_order_amount)
+}
+
+const chosenCoupon = computed(() => {
+  const coupon = coupons.value.find((item) => item.id === selectedCouponId.value) || null
+  return coupon && couponUsable(coupon) ? coupon : null
+})
+
+const discountAmount = computed(() => {
+  if (!chosenCoupon.value) return 0
+  return Math.min(Number(chosenCoupon.value.amount || 0), totalAmount.value)
+})
+
+const payableAmount = computed(() => Math.max(0, totalAmount.value - discountAmount.value))
+
+// 商品小计因库存/数量变化而下降时，自动清掉已不达门槛的选券。
+watch(totalAmount, () => {
+  if (
+    selectedCouponId.value &&
+    !coupons.value.some(
+      (coupon) => coupon.id === selectedCouponId.value && couponUsable(coupon),
+    )
+  ) {
+    selectedCouponId.value = 0
+  }
+})
 
 function parseItemIds(value: unknown): number[] {
   const raw = Array.isArray(value) ? value.join(',') : typeof value === 'string' ? value : ''
@@ -80,6 +115,25 @@ function refreshCheckoutItems(): void {
   }
 }
 
+// 优惠券读取失败不阻塞结算：页面提示错误并允许不使用优惠券继续下单。
+async function loadCoupons(): Promise<void> {
+  couponLoading.value = true
+  couponError.value = ''
+  try {
+    const list = await couponApi.mine()
+    coupons.value = list.filter((item) => item.state === 'available')
+    if (selectedCouponId.value && !coupons.value.some((item) => item.id === selectedCouponId.value)) {
+      selectedCouponId.value = 0
+    }
+  } catch (err) {
+    coupons.value = []
+    selectedCouponId.value = 0
+    couponError.value = getErrorMessage(err)
+  } finally {
+    couponLoading.value = false
+  }
+}
+
 // route.query.items 优先；没有参数时回退到购物车 store 的勾选项，兼容直接打开 /checkout。
 async function prepare(): Promise<void> {
   initializing.value = true
@@ -90,12 +144,12 @@ async function prepare(): Promise<void> {
       loadError.value = cart.error
       return
     }
-    try {
-      addresses.value = await addressApi.list()
-    } catch {
-      // 地址簿读取失败不阻塞结算：退回手动填写收货信息。
-      addresses.value = []
-    }
+    // 地址簿与优惠券并行加载，任一失败都不阻塞结算（地址退回手动填写，券按无券处理）。
+    const [loadedAddresses] = await Promise.all([
+      addressApi.list().catch(() => [] as Address[]),
+      loadCoupons(),
+    ])
+    addresses.value = loadedAddresses
     const preferred = addresses.value.find((item) => item.is_default) || addresses.value[0]
     selectedAddressId.value = preferred ? preferred.id : 0
     const requested = parseItemIds(route.query.items)
@@ -157,22 +211,21 @@ async function submitOrder(): Promise<void> {
     return
   }
 
-  const payload = selectedAddress
-    ? {
-        cart_item_ids: items.value.map((item) => item.id),
-        address_id: selectedAddress.id,
-        receiver_name: selectedAddress.receiver_name,
-        receiver_phone: selectedAddress.receiver_phone,
-        receiver_address: fullAddress(selectedAddress),
-        remark: remark.value.trim(),
-      }
-    : {
-        cart_item_ids: items.value.map((item) => item.id),
-        receiver_name: receiver.receiver_name.trim(),
-        receiver_phone: receiver.receiver_phone.trim(),
-        receiver_address: receiver.receiver_address.trim(),
-        remark: remark.value.trim(),
-      }
+  const payload: CreateOrderPayload = {
+    cart_item_ids: items.value.map((item) => item.id),
+    receiver_name: selectedAddress ? selectedAddress.receiver_name : receiver.receiver_name.trim(),
+    receiver_phone: selectedAddress ? selectedAddress.receiver_phone : receiver.receiver_phone.trim(),
+    receiver_address: selectedAddress
+      ? fullAddress(selectedAddress)
+      : receiver.receiver_address.trim(),
+    remark: remark.value.trim(),
+  }
+  if (selectedAddress) {
+    payload.address_id = selectedAddress.id
+  }
+  if (chosenCoupon.value) {
+    payload.user_coupon_id = chosenCoupon.value.id
+  }
 
   saveCheckoutDraft(payload)
   submitting.value = true
@@ -198,6 +251,16 @@ async function submitOrder(): Promise<void> {
     ) {
       await cart.load(true)
       refreshCheckoutItems()
+    }
+
+    // 优惠券不存在/已领完/重复/不可用/未达门槛：刷新券列表并清空选择，避免继续用失效券提交。
+    if (
+      err instanceof ApiError &&
+      err.code !== undefined &&
+      [40010, 40011, 40012, 40013, 40014].includes(err.code)
+    ) {
+      selectedCouponId.value = 0
+      await loadCoupons()
     }
   } finally {
     submitting.value = false
@@ -349,6 +412,51 @@ onMounted(() => {
           <section class="checkout-section surface">
             <div class="checkout-section__head">
               <div>
+                <span class="eyebrow">Coupons</span>
+                <h2>优惠券</h2>
+              </div>
+              <RouterLink
+                :to="{ name: 'coupons', query: { tab: 'mine' } }"
+                class="checkout-section__link"
+              >
+                我的优惠券
+              </RouterLink>
+            </div>
+
+            <div v-if="couponLoading" class="coupon-picker__state">正在加载优惠券…</div>
+            <div v-else-if="couponError" class="coupon-picker__error">
+              <span>{{ couponError }}</span>
+              <button type="button" class="btn btn--text btn--sm" @click="loadCoupons">重试</button>
+            </div>
+            <div v-else-if="coupons.length === 0" class="coupon-picker__empty">
+              <span>暂无可用优惠券</span>
+              <RouterLink :to="{ name: 'coupons' }" class="btn btn--text btn--sm">去领券</RouterLink>
+            </div>
+            <template v-else>
+              <div class="field">
+                <label class="field__label" for="checkout-coupon">选择优惠券</label>
+                <select id="checkout-coupon" v-model.number="selectedCouponId" class="input">
+                  <option :value="0">不使用优惠券</option>
+                  <option
+                    v-for="coupon in coupons"
+                    :key="coupon.id"
+                    :value="coupon.id"
+                    :disabled="!couponUsable(coupon)"
+                  >
+                    {{ coupon.title }} · 满 {{ formatPrice(coupon.min_order_amount) }} 减
+                    {{ formatPrice(coupon.amount) }}{{ couponUsable(coupon) ? '' : '（未达门槛）' }}
+                  </option>
+                </select>
+              </div>
+              <p v-if="chosenCoupon" class="coupon-picker__hint">
+                已选择「{{ chosenCoupon.title }}」，提交时由后端再次校验并核销。
+              </p>
+            </template>
+          </section>
+
+          <section class="checkout-section surface">
+            <div class="checkout-section__head">
+              <div>
                 <span class="eyebrow">Items</span>
                 <h2>商品清单</h2>
               </div>
@@ -392,12 +500,16 @@ onMounted(() => {
           <div class="checkout-summary__rows">
             <div><span>商品数量</span><strong>{{ selectedCount }} 件</strong></div>
             <div><span>商品小计</span><strong>{{ formatPrice(totalAmount) }}</strong></div>
+            <div v-if="chosenCoupon" class="checkout-summary__discount">
+              <span>优惠券 · {{ chosenCoupon.title }}</span>
+              <strong>-{{ formatPrice(discountAmount) }}</strong>
+            </div>
             <div><span>支付方式</span><strong>提交订单后支付</strong></div>
           </div>
 
           <div class="checkout-summary__total">
             <span>应付金额</span>
-            <strong>{{ formatPrice(totalAmount) }}</strong>
+            <strong>{{ formatPrice(payableAmount) }}</strong>
           </div>
 
           <p v-if="submitError" class="notice notice--error checkout-summary__error">
@@ -468,6 +580,39 @@ onMounted(() => {
   color: var(--ink-3);
   font-size: 0.7rem;
   padding-top: 0.25rem;
+}
+
+.checkout-section__link {
+  padding-top: 0.25rem;
+  color: var(--accent);
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+
+.coupon-picker__state,
+.coupon-picker__empty {
+  color: var(--ink-3);
+  font-size: 0.76rem;
+}
+
+.coupon-picker__empty,
+.coupon-picker__error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.coupon-picker__error {
+  color: var(--danger);
+  font-size: 0.76rem;
+}
+
+.coupon-picker__hint {
+  margin-top: 0.45rem;
+  color: var(--ink-3);
+  font-size: 0.68rem;
+  line-height: 1.6;
 }
 
 .checkout-form {
@@ -606,6 +751,18 @@ onMounted(() => {
 .checkout-summary__rows strong {
   color: var(--ink);
   font-weight: 600;
+}
+
+.checkout-summary__discount span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.checkout-summary__rows .checkout-summary__discount strong {
+  color: var(--green);
+  white-space: nowrap;
 }
 
 .checkout-summary__total {

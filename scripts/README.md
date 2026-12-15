@@ -30,10 +30,13 @@ npx ts-node --transpile-only db-init.ts
 # ④ 冒烟测试：注册→登录→鉴权→分类→商品→缓存→上下架→购物车→下单→支付→发货→确认收货→取消→清理
 npx ts-node --transpile-only smoke.ts
 
-# ⑤ 支付回调：签名校验、金额校验、重复回调幂等
+# ⑤ 优惠券：领取并发、下单核销、取消退回、停发与幂等重放
+npx ts-node --transpile-only coupon-test.ts
+
+# ⑥ 支付回调：签名校验、金额校验、重复回调幂等
 npx ts-node --transpile-only pay-test.ts
 
-# ⑥ 收货地址：CRUD、默认切换、越权、地址快照
+# ⑦ 收货地址：CRUD、默认切换、越权、地址快照
 npx ts-node --transpile-only address-test.ts
 ```
 
@@ -43,9 +46,9 @@ npx ts-node --transpile-only address-test.ts
 全部通过：N 项检查
 ```
 
-> N 随脚本演进变化：smoke 当前 81 项、pay-test 17 项、address-test 24 项。
+> N 随脚本演进变化：smoke 当前 81 项、coupon-test 52 项、pay-test 17 项、address-test 24 项。
 
-> **管理接口需要管理员角色**。smoke / load / idem-test / pay-test / address-test 会用 `docker exec` 执行
+> **管理接口需要管理员角色**。smoke / load / idem-test / pay-test / address-test / coupon-test 会用 `docker exec` 执行
 > `UPDATE users SET role=1 WHERE username='...'` 给自己注册的卖家账号授权（生产由运维执行同样的 SQL）。
 > 所以脚本机器上要能访问 MySQL 容器；容器名/账号密码可用 `--mysql-container`、`--mysql-user`、
 > `--mysql-password`、`--mysql-db` 调整，默认 `mall-mysql` / `root` / `123456` / `mall`。
@@ -82,6 +85,7 @@ npm run idem-test    # 幂等键：并发同 key 只生成一笔订单
 npm run ratelimit-test  # 限流：burst 之后返回 429
 npm run pay-test     # 支付回调：验签、金额校验、重复回调幂等
 npm run address-test # 收货地址：CRUD、默认切换、越权、地址快照
+npm run coupon-test  # 优惠券：并发领取、下单核销、取消退回、停发与幂等重放
 npm run reset -- --yes   # 清库（数据库 + Redis + RocketMQ）
 npm run typecheck    # tsc --noEmit，做完整类型检查
 ```
@@ -247,7 +251,7 @@ npm run reset -- --yes
 
 | 目标 | 动作 |
 | --- | --- |
-| MySQL | 按 `order_items → orders → cart_items → products → categories → users` 顺序 `TRUNCATE`（`--keep-users` 保留用户） |
+| MySQL | 按 `order_items → orders → cart_items → user_coupons → coupons → user_addresses → products → categories → users` 顺序 `TRUNCATE`（`--keep-users` 保留用户） |
 | Redis | `SCAN` + `UNLINK` 删除 `mall:*`；`--flush-redis` 改为整库 `FLUSHDB` |
 | RocketMQ | 删除业务 topic、`%RETRY%` 重试 topic、消费组 → 重建 topic → 位点重置到当前时间 |
 
@@ -256,7 +260,7 @@ npm run reset -- --yes
 | 参数 | 作用 |
 | --- | --- |
 | `--yes` | 确认执行（不加只打印计划） |
-| `--keep-users` | 保留用户表，只清商品/购物车/订单 |
+| `--keep-users` | 保留 `users` 表，其余业务表照常清理 |
 | `--flush-redis` | Redis 整库 flush，而不是只删 `mall:*` |
 | `--skip-redis` / `--skip-mq` / `--skip-mysql` | 跳过对应组件 |
 | `--mysql-container` / `--redis-container` / `--broker-container` | 容器名，默认 `mall-mysql` / `mall-redis` / `mall-rocketmq-broker` |
@@ -267,7 +271,7 @@ npm run reset -- --yes
 
 ```text
 === 完成
-  表:     6
+  表:     9
   Redis:  37
   MQ:     5 条命令成功
 ```
@@ -399,3 +403,44 @@ npx ts-node --transpile-only address-test.ts
 1. `is_default` 在编辑接口里只表示「设为默认」；传 `false` 不会取消默认，避免用户陷入「没有默认地址」状态；
 2. 地址保存为订单快照而不是外键：修改/删除地址都不影响历史订单；
 3. 前端地址管理页在 `/mall/` 的「个人中心 → 收货地址」，结算页会预选默认地址，也可切换为手动填写。
+
+---
+
+## 十三、优惠券测试（coupon-test.ts）
+
+覆盖满减券领取、下单核销、取消退回与停发语义：
+
+```powershell
+cd scripts
+npx ts-node --transpile-only coupon-test.ts
+```
+
+前置：已执行 `db-init.ts`（会自动导入 `010_coupon.sql`）、服务已启动；脚本会用 `docker exec` 给卖家授管理员，并创建两个测试买家。
+
+断言（共 52 项）：
+
+| 场景 | 预期 |
+| --- | --- |
+| 未登录访问领券列表/我的优惠券 | `401 / 10003` |
+| 普通用户创建优惠券 | `403 / 10004` |
+| 发放总量 0 / 门槛不大于面额 / 非法时间格式 | `400 / 10001` |
+| 管理端创建满减券 | 金额、门槛、库存、状态与 `claimed=false` 正确 |
+| 领取与重复领取 | 首次成功；同一用户再次领取 `409 / 40012`，第二个用户可领 |
+| 未开始/已过期券领取与使用 | `400 / 40013` |
+| 并发领取库存为 1 的券 | 只有一人成功，另一人 `409 / 40011`，`issued_count` 恰好为 1 |
+| 我的优惠券状态 | 可用 / 已过期分别计算；支付后为已使用 |
+| 未达门槛 / 别人的券 / 已使用券下单 | 分别 `400 / 40014`、`404 / 40010`、`400 / 40013` |
+| 达到门槛使用优惠券下单 | 订单记录 `original_amount/discount_amount/total_amount/coupon_title` 快照 |
+| 取消使用优惠券的订单 | 券退回为可用，订单再次使用成功 |
+| 支付后 | 券保持已使用；已使用的券不能再次下单 |
+| 并发使用同一张券下两单 | 只有一单成功，另一单 `400 / 40013`，券只绑定胜出的订单 |
+| 管理端停发 | 未领取用户不能再领；已领取用户仍可下单；取消后仍退回为可用 |
+| 管理端按 `status=0` 筛选 | 只返回停发券 |
+| 带 `Idempotency-Key` 下单并重放 | 返回同一笔订单，优惠券不重复核销 |
+
+说明：
+
+1. 脚本会停发本次创建的全部优惠券、取消自己创建的待支付订单，并删除测试商品/分类；
+   已支付订单、用户券与券模板会保留（模板已停发，不影响用户端领券列表）；
+2. 需要快速理解规则时，重点看三条 SQL：`coupons.issued_count` 条件更新、`user_coupons` 唯一键、`orders` 事务内的用户券 CAS 核销；
+3. 优惠券测试不依赖 RocketMQ；并发断言用 `Promise.all` 同时发请求。

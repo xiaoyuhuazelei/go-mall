@@ -7,8 +7,8 @@
 
 ## 1. 项目概览
 
-一个用于面试展示的商城后端：用户 / 分类 / 商品 / 购物车 / 订单，覆盖**鉴权、分页、事务、
-缓存一致性、防超卖、订单状态机、订单超时取消**等后端高频考点。
+一个用于面试展示的商城后端：用户 / 分类 / 商品 / 购物车 / 订单 / 收货地址 / 优惠券，覆盖**鉴权、分页、事务、
+缓存一致性、防超卖、订单状态机、订单超时取消、优惠券并发领取与核销**等后端高频考点。
 
 设计取向：**正确性优先于炫技**。每个组件先回答"它能带来什么、会引入什么故障"，再决定要不要上。
 典型例子：库存最终一致性方案本来可以用 Redis 预占 + 异步落库，最终选择 MySQL 条件更新 +
@@ -59,7 +59,7 @@ pkg/metrics             Prometheus 指标：registry、collector、/metrics hand
 pkg/ctxdata             从 gin.Context 取 user_id 等上下文值
 pkg/utils               JWT、价格转换等工具
 deploy                  docker-compose、初始化 SQL、RocketMQ 配置与 Nginx 网关配置
-scripts                 db-init / smoke / load / mq-test / idem-test / ratelimit-test / pay-test / address-test（TypeScript + ts-node）
+scripts                 db-init / smoke / load / mq-test / idem-test / ratelimit-test / pay-test / address-test / coupon-test（TypeScript + ts-node）
 admin                   Vue 3 + TypeScript + Element Plus 管理后台
 mall-web                Vue 3 + TypeScript + Vite + Pinia 用户商城前端
 ```
@@ -105,7 +105,7 @@ HTTP 请求
 | 1xxxx | 通用 | 10000 内部错误、10001 参数错误、10003 未登录、10004 无权限、10005 限流 |
 | 2xxxx | 用户 / 鉴权 | 20001 用户不存在、20002 用户名已存在、20003 密码错误、20004 token 失效 |
 | 3xxxx | 分类 / 商品 | 30005 商品不存在、30006 价格非法、30007 库存非法、30008 分类层级超限 |
-| 4xxxx | 购物车 / 订单 / 地址 | 40001 购物车项不存在、40003 订单不存在、40004 库存不足、40005 已下架、40006 状态不允许、40007 购物车为空、40008 幂等请求处理中、40009 收货地址不存在 |
+| 4xxxx | 购物车 / 订单 / 地址 / 优惠券 | 40001 购物车项不存在、40003 订单不存在、40004 库存不足、40005 已下架、40006 状态不允许、40007 购物车为空、40008 幂等请求处理中、40009 收货地址不存在、40010 优惠券不存在、40011 优惠券已领完、40012 重复领取、40013 优惠券不可用、40014 未达门槛 |
 | 5xxxx | 支付回调 | 50001 验签失败（401）、50002 金额与订单不一致（400） |
 
 业务码到 HTTP 状态的映射集中在 `errs.HTTPStatus`，例如：
@@ -122,8 +122,10 @@ HTTP 请求
 | `categories` | parent_id、name、sort | 软删除；树形（最多 3 级、防环）；删除前校验子分类与商品 |
 | `products` | price(分)、**stock**、**locked_stock**、**sales**、status | `idx_category_id`、`idx_status` |
 | `cart_items` | user_id、product_id、quantity | `uk_user_product`（最左前缀即 user_id） |
-| `orders` | order_no、user_id、total_amount、status、paid_at | `uk_order_no`、`idx_user_status_created`、`idx_status_created` |
+| `orders` | order_no、user_id、total_amount、original_amount、discount_amount、user_coupon_id、coupon_title、status、paid_at | `uk_order_no`、`idx_user_status_created`、`idx_status_created` |
 | `order_items` | order_id、product_id、**商品名与单价快照** | `idx_order_id` |
+| `coupons` | title、amount(分)、min_order_amount(分)、total_stock、issued_count、start_at、end_at、status | `idx_claim_window(status,start_at,end_at)` |
+| `user_coupons` | user_id、coupon_id、status、order_id、claimed_at、used_at | `uk_user_coupon(user_id,coupon_id)`、`idx_user_status`、`idx_coupon`、`idx_order` |
 
 两个可以展开讲的点：
 
@@ -329,7 +331,7 @@ pending(0) ──支付──▶ paid(1) ──管理员发货──▶ shipped(
 | 迁移 | 触发 | 接口 | 规则 |
 | --- | --- | --- | --- |
 | 0 → 1 | 用户模拟支付 / 网关回调 | `POST /orders/:id/pay`、`POST /payments/callback` | 只有待支付可支付，写 `paid_at`，锁定库存转销量 |
-| 0 → 2 | 用户取消 / 超时任务 | `POST /orders/:id/cancel`、MQ 消费 | 只有待支付可取消，释放锁定库存 |
+| 0 → 2 | 用户取消 / 超时任务 | `POST /orders/:id/cancel`、MQ 消费 | 只有待支付可取消，释放锁定库存，退回该单已核销的优惠券 |
 | 1 → 3 | 管理员发货 | `POST /admin/orders/:id/ship` | 管理员组（Auth + RequireAdmin），只有已支付可发货 |
 | 3 → 4 | 用户确认收货 | `POST /orders/:id/confirm` | 只能确认自己的订单，只有已发货可确认 |
 
@@ -337,6 +339,7 @@ pending(0) ──支付──▶ paid(1) ──管理员发货──▶ shipped(
 - 影响行数为 0 → `40006` / HTTP 409，天然防重复支付、重复取消、重复发货、重复确认收货；
 - 发货不用单独 SQL：Service 用订单自己的 `user_id` 复用 `UpdateStatusCAS`（等价于按 id + status 迁移），管理员身份已在 `RequireAdmin` 校验；
 - `canceled` / `completed` 是终态，没有反向迁移；退货/退款是另一条流程（未实现）；
+- 取消/超时在订单状态 CAS 成功后，同一事务内把 `user_coupons` 从已使用退回未使用；支付后的券保持已使用，不随支付回调重复核销；
 - 发货/收货只改 `status`，未单独记录 `shipped_at` / `completed_at`（`updated_at` 有变更时间）；真实场景应补时间戳与物流单号。
 
 ### 8.5 订单超时取消（RocketMQ + 扫表兜底）
@@ -665,6 +668,66 @@ X-Pay-Signature: hex(HMAC-SHA256(secret, timestamp + "." + rawBody))
 - 快照 vs 外键：订单保存收货信息副本而不是 `address_id` 外键——地址可能被删除或修改，历史订单必须保留当时的信息，代价是少量冗余；
 - 已知边界：没有省市区字典/行政区划校验、没有地址去重与导入，前端只提供简单表单。
 
+### 8.13 优惠券（C2）
+
+**范围**：只做满减券（`min_order_amount > amount > 0`）；不做分类限制、叠加、退款；后台只支持新建、列表、停发/恢复，不支持编辑/删除——已发出的券规则不可变，避免影响用户已领取的券。停发只阻止新领取，已领取的券在有效期内仍可使用。
+
+**数据与迁移**（`deploy/sql/010_coupon.sql`，可重复执行）：
+
+- `coupons`：`amount` / `min_order_amount` 以分存储，DTO 仍输出元字符串；`start_at` / `end_at` 同时是领取与使用时间窗；`status=0` 停发、`status=1` 启用；`issued_count` 为已领取数量；
+- `user_coupons`：`uk_user_coupon(user_id, coupon_id)` 保证每人每券只能领一次；`status=0` 未使用、`status=1` 已使用；`order_id` / `used_at` 记录占用订单；
+- `orders` 新增 `original_amount`、`discount_amount`、`user_coupon_id`、`coupon_title`；`total_amount` 仍是**实付金额**，支付回调金额核对口径不变；迁移会把老订单回填为 `original_amount = total_amount`、`discount_amount = 0`。
+
+**领取并发**：先条件 UPDATE 原子占库存，再插入用户券，两步在同一个事务：
+
+```sql
+-- 启用 + 在领取窗口内 + 还有余量才 +1
+UPDATE coupons
+   SET issued_count = issued_count + 1
+ WHERE id = ? AND status = 1
+   AND start_at <= ? AND end_at >= ?
+   AND issued_count < total_stock;
+
+INSERT INTO user_coupons (user_id, coupon_id, status, claimed_at) VALUES (?, ?, 0, ?);
+```
+
+- 库存 UPDATE 影响 0 行：再读模板区分原因——不存在 `404 / 40010`，停发/未开始/已过期 `400 / 40013`，确实领完 `409 / 40011`；
+- 重复领取由唯一键 `1062` 兜底，事务整体回滚，库存 UPDATE 不会留下“占位但没发券”的脏数据，返回 `409 / 40012`；
+- 服务层不需要先 SELECT 再判断，`issued_count` 不会超发；领取接口返回成功即可，用户券 ID 由 `GET /coupons/mine` 再查。
+
+**下单核销**：`POST /orders` 可选 `user_coupon_id`（用户券 ID，不是模板 ID）：
+
+- 校验归属、未使用、有效期内、商品小计达到门槛；别人的券/不存在的券统一 `404 / 40010`，不泄露存在性；已使用/过期/未开始 `400 / 40013`，未达门槛 `400 / 40014`；
+- 校验发生在订单事务内、库存锁定之后；先写订单（`total_amount = 小计 - discount`、`original_amount = 小计`、`discount_amount`、`coupon_title` 快照），再 CAS 核销：
+
+```sql
+UPDATE user_coupons
+   SET status = 1, order_id = ?, used_at = ?
+ WHERE id = ? AND user_id = ? AND status = 0;
+```
+
+- 影响 0 行 → `400 / 40013` 并回滚整单，库存、Redis 闸门令牌、购物车全部恢复；
+- 并发用同一张券只可能有一单成功：先到的事务把 `status` 改成 1，后到的在 CAS 处 0 行（或在事务内读到已使用）；
+- 幂等重放正常命中幂等记录时直接返回原订单，不重新解析/核销优惠券，因此不会二次扣券；幂等记录丢失后的兜底属于既有幂等链路的边界。
+
+**取消/超时退回**：
+
+- 手动取消与 `CancelExpired` 在订单状态 CAS 成功后，同一事务内执行：
+
+```sql
+UPDATE user_coupons
+   SET status = 0, order_id = NULL, used_at = NULL
+ WHERE order_id = ? AND status = 1;
+```
+
+- 与库存释放一样，只有赢得订单状态 CAS 的一方会执行，重复取消/超时竞争不会重复退回；
+- 退回后的券只要还在 `[start_at, end_at]` 内即可再次使用；
+- 支付后订单不再是待支付，不能取消，券保持已使用；当前不做支付后退款/退券。
+
+**我的优惠券状态**：由查询时计算，不跑后台任务——`status=1` 为 `used`；否则 `now > end_at` 为 `expired`；其余为 `available`。`GET /coupons` 只返回启用且未过期的模板（含未开始，带当前用户 `claimed`），停发后模板不再出现在领券中心但已领取的券仍可使用；管理端 `GET /admin/coupons` 可查看全部并支持关键词/状态筛选。
+
+**已知边界**：不支持分类/商品限制、叠加、指定用户发放、转赠、退款退券与过期任务；管理端不提供编辑/删除。验证脚本 `scripts/coupon-test.ts` 共 52 项，覆盖领取并发、门槛/归属/时间窗校验、订单金额、取消退回、支付后保持已使用、并发用券、停发语义与幂等重放。
+
 ## 9. 配置体系
 
 - 单一来源：`config/config.yaml`（gitignored，本地真实配置）；模板 `config.example.yaml`；
@@ -763,6 +826,7 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 | `scripts/ratelimit-test.ts` | 限流：登录按 IP、下单按用户，burst 之后 429 / 10005、`Retry-After`、`X-RateLimit-Remaining` | ~10s |
 | `scripts/pay-test.ts` | 支付回调：错误签名/过期时间戳/篡改报文 401、金额不一致 400、重复回调幂等、已取消订单 409 | 秒级 |
 | `scripts/address-test.ts` | 收货地址：CRUD、默认切换、越权 404、上限 20、用地址下单快照、删地址不影响历史订单 | 秒级 |
+| `scripts/coupon-test.ts` | 优惠券：52 项断言，覆盖领取并发/重复领取、失效券与越权券、订单金额、取消退回、支付后已使用、并发用券、停发与幂等重放 | 秒级 |
 
 ## 13. 部署
 
@@ -788,8 +852,8 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 
 `admin/` 是独立的 Vue 3 + TypeScript + Element Plus 工程，不参与 Go 模块构建；通过 HTTP 调用 C 端既有接口和新增的管理员读取接口。
 
-- 页面：数据概览、商品、分类、订单、用户；
-- 管理员接口：`GET /api/v1/admin/dashboard`、`GET /api/v1/admin/products`、`GET /api/v1/admin/orders`、`GET /api/v1/admin/orders/:id`；用户状态与角色仍走 `PATCH /api/v1/users/:id/status`、`PATCH /api/v1/users/:id/role`；
+- 页面：数据概览、商品、分类、订单、优惠券、用户；
+- 管理员接口：`GET /api/v1/admin/dashboard`、`GET /api/v1/admin/products`、`GET /api/v1/admin/orders`、`GET /api/v1/admin/orders/:id`、`GET /api/v1/admin/coupons`、`POST /api/v1/admin/coupons`、`PATCH /api/v1/admin/coupons/:id/status`；用户状态与角色仍走 `PATCH /api/v1/users/:id/status`、`PATCH /api/v1/users/:id/role`；
 - 权限：新增管理接口全部挂在管理员分组，`RequireAdmin` 每次请求查库校验 `role=1` 和用户状态；前端隐藏操作只是体验优化，不是安全边界；
 - 防护：管理员不能禁用自己，也不能取消自己的管理员角色；
 - 开发：Vite 把 `/api` 代理到本地后端，开发服务器保持根路径；生产：管理后台只负责构建静态资源（base 为 `/admin/`），由 Compose 的 `admin-build` 写入 `admin-dist` 卷，独立 `nginx` 网关托管并代理 API（见 13.3）；
@@ -800,8 +864,8 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 
 `mall-web/` 是独立的 Vue 3 + TypeScript + Vite + Pinia + Vue Router + Axios 工程，不参与 Go 模块构建；调用既有 C 端接口，不新增收藏、修改个人资料等后端能力。详细说明见 [mall-web/README.md](../mall-web/README.md)。
 
-- 页面：首页、全部商品（分类/搜索/价格/排序/分页）、商品详情、购物车、确认订单、订单列表/详情、收货地址管理、登录注册、个人中心；
-- 接口：商品与分类为公开接口；购物车、订单、个人资料需要登录；下单支持 `Idempotency-Key`，网络失败重试时前端复用同一 key；
+- 页面：首页、全部商品（分类/搜索/价格/排序/分页）、商品详情、购物车、确认订单、优惠券、订单列表/详情、收货地址管理、登录注册、个人中心；
+- 接口：商品与分类为公开接口；购物车、订单、地址、优惠券、个人资料需要登录；下单支持 `Idempotency-Key`，网络失败重试时前端复用同一 key；结算页可选 `user_coupon_id`，优惠券页支持领券中心/我的优惠券；
 - 订单列表接口暂不返回商品明细，因此列表展示订单号、状态、金额与收货信息；商品明细在 `GET /orders/:id` 的详情页展示；
 - 视觉：奶油底色 + 朱红/琥珀点缀、衬线标题、自绘商品封面占位图、移动优先底部导航；不使用 Element Plus，避免与管理后台共用外观；
 - 开发：Vite 端口 `5174`，开发服务器使用根路径，`/api` 代理到 `127.0.0.1:8080`；本地 `start-dev` 脚本只让当前进程使用 nvm 的 Node 22.10.0；
@@ -829,8 +893,9 @@ Nginx 不再打进 `admin` 或 `mall-web` 镜像，而是作为独立的 `nginx:
 | 监控 | Prometheus 指标已接入（HTTP/缓存/订单/闸门/对账/MQ） | 可加告警规则与 Grafana 面板 |
 | 分类 | 树形（邻接表 + 3 级上限 + 防环），商品支持按父分类筛选（含子分类） | 已落地（2026-12-15）；可按需支持多级分类导航 |
 | 支付 | 模拟支付 + 模拟网关回调（HMAC 验签、时间戳防重放、金额核对、重复回调幂等） | 已落地（2026-12-15）；真实场景需支付流水表、退款回调与日终对账 |
-| 用户商城 | 已覆盖浏览/搜索/购物车/结算/地址簿/订单/账号；收藏、个人资料编辑未实现 | 如需收藏/资料编辑，先补后端接口与表 |
-| 权限 | 用户 / 管理员两级，管理接口实时查库校验，注册只产生普通用户 | 已落地（2026-12-15）；管理后台已覆盖商品/分类/订单/用户，可继续扩展细粒度权限点 |
+| 用户商城 | 已覆盖浏览/搜索/购物车/结算/地址簿/优惠券/订单/账号；收藏、个人资料编辑及支付后退款未实现 | 如需收藏/资料编辑，先补后端接口与表 |
+| 权限 | 用户 / 管理员两级，管理接口实时查库校验，注册只产生普通用户 | 已落地（2026-12-15）；管理后台已覆盖商品/分类/订单/优惠券/用户，可继续扩展细粒度权限点 |
+| 优惠券 | 满减券领取/核销/取消退回，每人每券限领 1 张，停发只阻止新领取 | 已落地（2026-12-15）；不做叠加/分类限制/支付后退款退券/过期任务 |
 
 ## 15. 变更记录
 
@@ -861,6 +926,7 @@ Nginx 不再打进 `admin` 或 `mall-web` 镜像，而是作为独立的 `nginx:
 | 2026-12-15 | 支付 | 新增模拟支付网关回调 `POST /payments/callback`：HMAC-SHA256 验签 + 时间戳防重放 + 金额核对，重复/并发回调幂等，`pkg/pay` 单元测试与 `pay-test.ts` |
 | 2026-12-15 | 订单 | 状态机补全为 0→1→3→4：新增管理员发货 `POST /admin/orders/:id/ship` 与用户确认收货 `POST /orders/:id/confirm`，全部 CAS；管理后台订单页加发货按钮，用户商城加确认收货与状态筛选/徽标，仪表盘统计与销售额纳入已发货/已完成 |
 | 2026-12-15 | 地址簿 | 新增 `user_addresses`（`009_user_address.sql`）与地址 CRUD/默认切换接口；下单支持可选 `address_id` 生成收货快照；mall-web 增加地址管理页与结算地址选择；新增 `address-test.ts`（24 项） |
+| 2026-12-15 | 优惠券 | 新增 `coupons` / `user_coupons`（`010_coupon.sql`）与订单优惠字段；满减券领取（并发限量/每人一张）、下单核销、取消/超时退回；管理端创建/列表/停发，mall-web 领券中心/我的优惠券/结算选券；新增 `coupon-test.ts`（52 项） |
 
 ## 16. 新增功能时的更新清单
 

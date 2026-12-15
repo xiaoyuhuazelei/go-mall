@@ -24,6 +24,7 @@ type Handlers struct {
 	Cart       *controller.CartController
 	Orders     *controller.OrderController
 	Addresses  *controller.AddressController
+	Coupons    *controller.CouponController
 	Dashboard  *controller.DashboardController
 }
 
@@ -148,6 +149,11 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 			authorized.DELETE("/addresses/:id", h.Addresses.Delete)
 			authorized.PATCH("/addresses/:id/default", h.Addresses.SetDefault)
 
+			// 优惠券：领取与我的券都按当前用户隔离
+			authorized.GET("/coupons", h.Coupons.List)
+			authorized.POST("/coupons/:id/claim", h.Coupons.Claim)
+			authorized.GET("/coupons/mine", h.Coupons.Mine)
+
 			// 下单按用户限流：防连点，同时不误伤正常的并发用户
 			authorized.POST("/orders", middleware.RateLimit(middleware.RateLimitOptions{
 				Limiter: opts.Limiter,
@@ -173,6 +179,11 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 			admin.GET("/admin/orders", h.Orders.AdminList)
 			admin.GET("/admin/orders/:id", h.Orders.AdminGet)
 			admin.POST("/admin/orders/:id/ship", h.Orders.Ship)
+
+			// 优惠券：创建/列表/停发
+			admin.GET("/admin/coupons", h.Coupons.AdminList)
+			admin.POST("/admin/coupons", h.Coupons.AdminCreate)
+			admin.PATCH("/admin/coupons/:id/status", h.Coupons.AdminUpdateStatus)
 
 			admin.GET("/users", h.Users.List)
 			admin.GET("/users/:id", h.Users.Get)

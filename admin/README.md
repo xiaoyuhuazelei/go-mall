@@ -2,7 +2,7 @@
 
 与 `go-mall` 后端配套的管理后台：Vue 3 + TypeScript + Vite + Element Plus + Pinia。
 
-管理后台不改变原有 C 端接口语义，只补充管理员专用读取接口、用户角色/状态管理接口，以及仪表盘聚合接口。
+管理后台不改变原有 C 端接口语义，只补充管理员专用读取接口、用户角色/状态管理接口、优惠券管理接口，以及仪表盘聚合接口。
 
 ## 功能
 
@@ -10,7 +10,8 @@
 - 数据概览：用户/商品/订单统计、销售额、今日数据、订单状态分布、最近订单、快捷入口
 - 商品管理：关键词/分类/状态筛选，价格与库存展示，新增、编辑、上下架、删除
 - 分类管理：最多 3 级分类树，新增、编辑、移动父分类、启停、删除
-- 订单管理：订单列表、状态筛选（待支付/已支付/已发货/已完成/已取消）、发货、详情抽屉、商品快照明细
+- 订单管理：订单列表、状态筛选（待支付/已支付/已发货/已完成/已取消）、发货、详情抽屉、商品快照明细，详情展示优惠券冲抵
+- 优惠券管理：优惠券列表、关键词/启用状态筛选，创建满减券（面额、门槛、总量、领取时间窗），停发/恢复发放；停发只阻止新领取，已领取的券仍可使用
 - 用户管理：用户筛选、启用/禁用、授予/取消管理员角色
 - 防护：当前登录管理员不能在界面上禁用或降级自己，后端同样做保护
 - 会话：token 存 `localStorage`，401 自动清理并跳转登录页
@@ -116,6 +117,7 @@ npm.cmd run preview    # 预览 dist/（默认路径 /admin/）
 | 商品管理 | `/products` | `GET /api/v1/admin/products`，商品 CRUD、`PATCH /api/v1/products/:id/status` |
 | 分类管理 | `/categories` | `GET /api/v1/categories/tree`，分类 CRUD |
 | 订单管理 | `/orders` | `GET /api/v1/admin/orders`、`GET /api/v1/admin/orders/:id`、`POST /api/v1/admin/orders/:id/ship` |
+| 优惠券管理 | `/coupons` | `GET /api/v1/admin/coupons`、`POST /api/v1/admin/coupons`、`PATCH /api/v1/admin/coupons/:id/status` |
 | 用户管理 | `/users` | `GET /api/v1/users`、`PATCH /api/v1/users/:id/status`、`PATCH /api/v1/users/:id/role` |
 
 管理端读取接口统一由 `RequireAdmin` 中间件保护。角色不写入 JWT，而是在每次请求中查库校验，所以授予/取消管理员、禁用账号会立即生效。
@@ -167,7 +169,7 @@ admin/
 │  ├─ styles/        # 主题变量与 Element Plus 视觉覆盖
 │  ├─ types/         # 接口与路由类型
 │  ├─ utils/         # 会话、格式化、状态字典
-│  └─ views/         # 登录、概览、商品、分类、订单、用户、404
+│  └─ views/         # 登录、概览、商品、分类、订单、优惠券、用户、404
 ├─ Dockerfile        # 只构建静态资源，不包含 nginx 运行阶段
 ├─ start-dev.cmd     # Windows 一键启动：当前进程使用 nvm 的 Node 22.10.0
 ├─ start-dev.ps1

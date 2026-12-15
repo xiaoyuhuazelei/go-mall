@@ -6,11 +6,11 @@
 Go 1.26 + Gin + GORM 商城后端：缓存击穿保护、库存防超卖、RocketMQ 超时取消、Prometheus 指标。
 
 > 用于面试展示的完整后端项目：分层清晰、边界明确、关键路径可验证。
-> 81 项端到端断言 + 并发压测 + 超时链路自动化测试。
+> 81 项冒烟断言 + 优惠券/支付回调/地址簿专项断言 + 并发压测 + 超时链路自动化测试。
 >
-> 配套管理后台：`admin/`（Vue 3 + TypeScript + Element Plus），覆盖登录、数据概览、商品、分类、订单与用户管理。
+> 配套管理后台：`admin/`（Vue 3 + TypeScript + Element Plus），覆盖登录、数据概览、商品、分类、订单、优惠券与用户管理。
 >
-> 配套用户商城前端：`mall-web/`（Vue 3 + TypeScript + Vite + Pinia），覆盖首页、分类搜索、商品详情、购物车、结算下单、订单、登录注册与个人中心，采用自绘的奶油/朱红商城视觉。
+> 配套用户商城前端：`mall-web/`（Vue 3 + TypeScript + Vite + Pinia），覆盖首页、分类搜索、商品详情、购物车、结算下单、优惠券、订单、登录注册与个人中心，采用自绘的奶油/朱红商城视觉。
 
 ## 功能亮点
 
@@ -20,12 +20,13 @@ Go 1.26 + Gin + GORM 商城后端：缓存击穿保护、库存防超卖、Rocke
 - **商品**：分类树（最多 3 级、移动防环），按父分类筛选自动包含子分类
 - **订单**：状态机 CAS（待支付→已支付→已发货→已完成 / 已取消），RocketMQ 延迟消息取消 + 扫表兜底，MQ 不可用自动降频
 - **地址簿**：收货地址增删改查 + 默认地址事务切换，下单传 `address_id` 生成收货快照，删除地址不影响历史订单
+- **优惠券**：满减券领券中心、每人每券限领 1 张、原子扣减库存；下单核销、取消/超时退回，支付后保持已使用；停发只阻止新领取，不影响已领取的券
 - **支付回调**：模拟网关回调，HMAC-SHA256 验签 + 时间戳防重放 + 金额核对，重复回调幂等
 - **可观测**：zap 结构化日志 + `request_id`，Prometheus 12 类指标
 - **防护**：登录按 IP、下单按用户的 Redis 令牌桶限流，Redis 不可用自动 fail-open
-- **测试**：smoke 81 项、支付回调 17 项、收货地址 24 项、并发防超卖压测、超时链路脚本，以及一键清库脚本
-- **管理后台**：Vue 3 + TypeScript + Element Plus，管理员专用接口、角色即时生效、订单/分类/用户管理与数据概览
-- **用户商城**：Vue 3 + TypeScript + Vite + Pinia，自定义奶油/朱红商城视觉；覆盖浏览、搜索、购物车、结算、订单、收货地址与账号的完整购物链路
+- **测试**：smoke 81 项、优惠券 52 项、支付回调 17 项、收货地址 24 项、并发防超卖压测、超时链路脚本，以及一键清库脚本
+- **管理后台**：Vue 3 + TypeScript + Element Plus，管理员专用接口、角色即时生效、商品/分类/订单/优惠券/用户管理与数据概览
+- **用户商城**：Vue 3 + TypeScript + Vite + Pinia，自定义奶油/朱红商城视觉；覆盖浏览、搜索、购物车、结算、优惠券、订单、收货地址与账号的完整购物链路
 - **部署**：独立 `nginx` 网关容器，统一提供 `/admin/`（管理后台）、`/mall/`（用户商城前端）和 `/api/`（后端）三个路径
 
 ## 技术栈
@@ -129,7 +130,7 @@ curl.exe http://127.0.0.1:8081/healthz   # app2
 - `nginx` 是运行时唯一的 Nginx 网关容器，统一提供三个路径：`/admin/` 管理后台、`/mall/` 用户商城前端、`/api/` 后端（upstream `mall_api` 默认轮询 `app1`/`app2`）；根路径 `/` 会跳转到 `/mall/`；
 - `admin-build` 是一次性 Node 20 构建任务，把生产 base 为 `/admin/` 的 `admin/dist` 写入共享卷 `admin-dist` 后退出；`admin` 不再是常驻容器；
 - `mall-build` 是另一个一次性 Node 20 构建任务，把生产 base 为 `/mall/` 的 `mall-web/dist` 写入共享卷 `mall-dist` 后退出；Nginx 同时只读挂载 `admin-dist` 与 `mall-dist`；
-- 用户商城前端覆盖首页、分类搜索、商品详情、购物车、结算下单、订单、登录注册和个人中心，只复用既有后端接口；详情见 [mall-web/README.md](mall-web/README.md)；
+- 用户商城前端覆盖首页、分类搜索、商品详情、购物车、结算下单、优惠券、订单、登录注册和个人中心，只复用既有后端接口；详情见 [mall-web/README.md](mall-web/README.md)；
 - 修改 `deploy/nginx/nginx.conf` 后执行 `nginx -t` + `nginx -s reload` 即可生效；首次启动数据库时 `008_admin_seed.sql` 会创建演示管理员。**生产环境部署前请删除该种子文件，或首次登录后立即改密**；
 - compose 里的 MySQL 密码与 JWT secret 仅供本地演示，生产请换成密钥管理。
 
@@ -250,6 +251,7 @@ cd E:\wxworkspace\mall\scripts
 npm install
 npx ts-node --transpile-only db-init.ts
 npx ts-node --transpile-only smoke.ts
+npx ts-node --transpile-only coupon-test.ts
 npx ts-node --transpile-only load.ts --concurrency 20 --stock 5
 ```
 
@@ -393,7 +395,7 @@ npx ts-node --transpile-only reset.ts          # 只看计划
 npx ts-node --transpile-only reset.ts --yes    # 执行
 ```
 
-会清空：6 张表（`TRUNCATE`）、`mall:*` 全部缓存与库存 key、RocketMQ 的 topic / 重试 topic / 消费组并重建。
+会清空：9 张表（`order_items`、`orders`、`cart_items`、`user_coupons`、`coupons`、`user_addresses`、`products`、`categories`、`users`，`TRUNCATE`）、`mall:*` 全部缓存与库存 key、RocketMQ 的 topic / 重试 topic / 消费组并重建。
 `--keep-users` 保留用户，`--skip-redis` / `--skip-mq` 跳过对应组件。详见 [scripts/README.md](scripts/README.md) 第九节。
 
 ### 11. 指标（Prometheus）
@@ -439,14 +441,20 @@ curl http://127.0.0.1:8080/metrics | Select-String "mall_"
 | PUT | /api/v1/addresses/:id | ✅ | 编辑收货地址 |
 | DELETE | /api/v1/addresses/:id | ✅ | 删除收货地址（删默认地址时自动提升另一条） |
 | PATCH | /api/v1/addresses/:id/default | ✅ | 设为默认地址（事务内切换） |
-| POST | /api/v1/orders | ✅ | 从购物车下单（事务内锁定库存），支持 `address_id` 生成收货快照与 `Idempotency-Key` 去重 |
+| GET | /api/v1/coupons | ✅ | 可领取优惠券列表（不含已过期/停发，带 `claimed`，未开始券也会展示） |
+| POST | /api/v1/coupons/:id/claim | ✅ | 领取优惠券（每人每券限 1 张，原子扣减限量库存） |
+| GET | /api/v1/coupons/mine | ✅ | 我的优惠券（`available` / `used` / `expired`） |
+| POST | /api/v1/orders | ✅ | 从购物车下单（事务内锁定库存），支持 `address_id` 收货快照、`user_coupon_id` 核销优惠券与 `Idempotency-Key` 去重 |
 | GET | /api/v1/orders | ✅ | 我的订单分页 |
 | GET | /api/v1/orders/:id | ✅ | 订单详情（含明细快照） |
-| POST | /api/v1/orders/:id/cancel | ✅ | 取消订单并释放锁定库存 |
+| POST | /api/v1/orders/:id/cancel | ✅ | 取消订单并释放锁定库存，退回该单已核销的优惠券 |
 | POST | /api/v1/orders/:id/confirm | ✅ | 确认收货（已发货 → 已完成，只能确认自己的订单） |
 | POST | /api/v1/orders/:id/pay | ✅ | 模拟支付（待支付 → 已支付，锁定库存转销量） |
 | POST | /api/v1/payments/callback | 签名 | 模拟支付网关回调（HMAC 签名 + 时间戳 + 金额校验，重复回调幂等） |
 | GET | /api/v1/admin/dashboard | ✅ 管理员 | 管理后台数据概览与最近订单 |
+| GET | /api/v1/admin/coupons | ✅ 管理员 | 优惠券分页（支持关键词与启用/停发状态筛选） |
+| POST | /api/v1/admin/coupons | ✅ 管理员 | 创建满减券（面额、门槛、库存与领取时间窗） |
+| PATCH | /api/v1/admin/coupons/:id/status | ✅ 管理员 | 启用/停发优惠券（停发只阻止新领取，不收回已领取的券） |
 | GET | /api/v1/admin/products | ✅ 管理员 | 全部商品（含下架），支持关键词/分类/状态/价格筛选 |
 | GET | /api/v1/admin/orders | ✅ 管理员 | 全部订单分页（支持订单号/收货人/手机号/状态筛选） |
 | GET | /api/v1/admin/orders/:id | ✅ 管理员 | 订单详情（管理员视角） |
@@ -511,7 +519,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/api/v1/profile `
 | 1xxxx | 10000-10005 | 通用：内部错误、参数错误、404、401、403、限流 |
 | 2xxxx | 20001-20005 | 用户：不存在、已存在、密码错误、token 无效、账号禁用 |
 | 3xxxx | 30001-30008 | 分类与商品：不存在、重名、有子分类/商品、价格非法、库存非法、分类层级超限 |
-| 4xxxx | 40001-40009 | 购物车、订单与地址：项不存在、数量非法、订单不存在、库存不足、已下架、状态非法、购物车为空、幂等请求处理中、收货地址不存在 |
+| 4xxxx | 40001-40014 | 购物车、订单、地址与优惠券：项不存在、数量非法、订单不存在、库存不足、已下架、状态非法、购物车为空、幂等请求处理中、收货地址不存在、优惠券不存在、已领完、重复领取、不可用、未达门槛 |
 | 5xxxx | 50001-50002 | 支付回调：验签失败（401）、金额与订单不一致（400） |
 
 ## 测试
@@ -529,6 +537,7 @@ cd scripts
 npm install                                    # 仅首次
 npx ts-node --transpile-only db-init.ts        # 建表（幂等）
 npx ts-node --transpile-only smoke.ts          # 81 项端到端断言（含缓存与失效断言）
+npx ts-node --transpile-only coupon-test.ts    # 优惠券：领取并发、下单核销、取消退回、停发与幂等（52 项）
 npx ts-node --transpile-only load.ts --concurrency 20 --stock 5   # 并发防超卖
 npx ts-node --transpile-only idem-test.ts                        # 幂等键：并发同 key 只下一单
 npx ts-node --transpile-only ratelimit-test.ts                   # 限流：burst 之后返回 429

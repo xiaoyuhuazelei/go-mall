@@ -112,6 +112,9 @@ export interface Order {
   order_no: string
   user_id: number
   total_amount: string
+  original_amount: string
+  discount_amount: string
+  coupon_title: string
   status: OrderStatus
   status_text: string
   receiver_name: string
@@ -133,6 +136,8 @@ export interface CreateOrderPayload {
   cart_item_ids: number[]
   /** 传地址簿 ID 时由后端生成收货快照；receiver_* 仍会携带（后端会忽略）。 */
   address_id?: number
+  /** 选中的用户优惠券 ID（非优惠券模板 ID）；不传表示不使用优惠券。 */
+  user_coupon_id?: number
   receiver_name: string
   receiver_phone: string
   receiver_address: string
@@ -162,4 +167,37 @@ export interface AddressPayload {
   district: string
   detail: string
   is_default: boolean
+}
+
+/** 优惠券模板（领券中心）。claimed 表示当前用户是否已经领过。 */
+export interface Coupon {
+  id: number
+  title: string
+  amount: string
+  min_order_amount: string
+  total_stock: number
+  issued_count: number
+  start_at: string
+  end_at: string
+  status: 0 | 1
+  claimed: boolean
+  created_at: string
+}
+
+export type MyCouponState = 'available' | 'used' | 'expired'
+
+/** 当前用户持有的优惠券。id 是用户券 ID，下单时传 user_coupon_id。 */
+export interface MyCoupon {
+  id: number
+  coupon_id: number
+  title: string
+  amount: string
+  min_order_amount: string
+  start_at: string
+  end_at: string
+  status: 0 | 1
+  state: MyCouponState
+  order_id?: number
+  claimed_at: string
+  used_at?: string
 }

@@ -2,7 +2,7 @@
 
 `go-mall` 的用户商城前端：Vue 3 + TypeScript + Vite + Pinia + Vue Router + Axios。
 
-它复用后端既有接口（含 C1 补齐的收货地址簿），不新增收藏、修改个人资料等能力。视觉上使用独立的商城风格：奶油底色、朱红与琥珀点缀、衬线标题、自绘商品封面占位图和移动优先的底部导航，不套用管理后台的 Element Plus 外观。
+它复用后端既有接口（含 C1 补齐的收货地址簿、C2 补齐的满减优惠券），不新增收藏、修改个人资料等能力。视觉上使用独立的商城风格：奶油底色、朱红与琥珀点缀、衬线标题、自绘商品封面占位图和移动优先的底部导航，不套用管理后台的 Element Plus 外观。
 
 ## 功能
 
@@ -10,9 +10,10 @@
 - 分类与搜索：按分类树筛选、关键词搜索、价格区间、排序、分页
 - 商品详情：价格、库存、销量、数量选择、加入购物车、立即购买、同分类推荐
 - 购物车：选择商品、全选、修改数量、删除、清空、结算清单
-- 结算下单：优先选择地址簿（默认预选，可切换手动填写），填写收货人/手机号/地址/备注，带 `Idempotency-Key` 提交订单
+- 结算下单：优先选择地址簿（默认预选，可切换手动填写），选择可用优惠券并实时预览优惠金额，填写收货人/手机号/地址/备注，带 `Idempotency-Key` 提交订单
+- 优惠券：领券中心（库存进度、未开始/已领完/已领取状态）、我的优惠券（可使用/已使用/已过期）、每人限领一张
 - 收货地址：地址列表、新增、编辑、删除、设为默认（默认地址在前）
-- 订单：订单列表、状态筛选、订单详情、模拟支付、取消、确认收货
+- 订单：订单列表、状态筛选、订单详情、模拟支付、取消、确认收货；展示商品合计、优惠券冲抵与实付金额
 - 账号：注册、登录、个人中心、订单概览、退出登录
 - 登录态：JWT 存 `localStorage`；401 自动清理并带着当前地址回到登录页
 - 响应式：桌面端完整导航，移动端底部 Tab Bar 与移动搜索
@@ -98,19 +99,21 @@ npm.cmd run preview    # 预览 dist/，默认 4174，路径 /mall/
 | 全部商品 | `/products` | `GET /api/v1/products`、`GET /api/v1/categories/tree` |
 | 商品详情 | `/products/:id` | `GET /api/v1/products/:id`、`GET /api/v1/products`（推荐） |
 | 购物车 | `/cart` | `GET/POST/PUT/DELETE /api/v1/cart*` |
-| 确认订单 | `/checkout` | `GET /api/v1/cart`、`GET /api/v1/addresses`、`POST /api/v1/orders` |
+| 确认订单 | `/checkout` | `GET /api/v1/cart`、`GET /api/v1/addresses`、`GET /api/v1/coupons/mine`、`POST /api/v1/orders`（可带 `user_coupon_id`） |
 | 我的订单 | `/orders` | `GET /api/v1/orders`、`POST /api/v1/orders/:id/pay`、`POST /api/v1/orders/:id/cancel`、`POST /api/v1/orders/:id/confirm` |
 | 订单详情 | `/orders/:id` | `GET /api/v1/orders/:id`、支付、取消、确认收货 |
+| 优惠券 | `/coupons` | `GET /api/v1/coupons`、`POST /api/v1/coupons/:id/claim`、`GET /api/v1/coupons/mine` |
 | 收货地址 | `/account/addresses` | `GET/POST /api/v1/addresses`、`PUT/DELETE /api/v1/addresses/:id`、`PATCH /api/v1/addresses/:id/default` |
 | 登录/注册 | `/login`、`/register` | `POST /api/v1/auth/login`、`POST /api/v1/users` |
-| 个人中心 | `/account` | `GET /api/v1/profile`、`GET /api/v1/orders`（聚合订单数） |
+| 个人中心 | `/account` | `GET /api/v1/profile`、`GET /api/v1/orders`（聚合订单数），入口到地址簿与优惠券 |
 
 说明：
 
-- 前端只调用后端接口，不直接访问数据库/缓存；地址簿接口随 C1 在后端补齐；
-- 订单列表接口目前不返回商品明细，列表页展示订单号、状态、金额和收货信息，商品明细在订单详情页查看；
+- 前端只调用后端接口，不直接访问数据库/缓存；地址簿接口随 C1 在后端补齐，满减优惠券接口随 C2 在后端补齐；
+- 订单列表接口目前不返回商品明细，列表页展示订单号、状态、实付金额、优惠信息和收货信息，商品明细在订单详情页查看；
 - 下单时前端生成 `Idempotency-Key` 并暂存在 `sessionStorage`，同一标签页刷新后仍会复用；下单成功后清除，重复请求由后端返回同一订单；
 - 选中地址簿地址时只提交 `address_id`（同时附带快照字段，后端以地址为准）；手动填写时才使用 `sessionStorage` 结算草稿回填；
+- 结算页只拉取 `state=available` 的用户券并默认不选券；门槛不足的券在下拉框禁用，优惠金额仅做前端预览，最终金额、门槛与核销由后端事务再次校验；下单失败时错误码会清理失效券选择并刷新券列表；
 - 商品 `cover_url` 为空时使用自绘封面占位图；购物车、订单明细缺少分类/封面字段时同样使用占位图。
 
 ## 生产构建与部署
@@ -148,7 +151,7 @@ mall-web/
 │  ├─ styles/         全局设计变量与基础样式
 │  ├─ types/          API 类型与路由 meta 扩展
 │  ├─ utils/          价格/日期格式化、会话、幂等键、结算草稿
-│  └─ views/          首页、商品、购物车、结算、订单、登录注册、个人中心
+│  └─ views/          首页、商品、购物车、结算、优惠券、订单、登录注册、个人中心
 ├─ public/favicon.svg
 ├─ Dockerfile         构建阶段使用；Nginx 不在该镜像中
 ├─ start-dev.cmd      本地 Node 22.10.0 启动包装器

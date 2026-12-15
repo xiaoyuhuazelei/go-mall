@@ -16,6 +16,7 @@ export type UserStatus = 0 | 1
 export type UserRole = 0 | 1
 export type ProductStatus = 0 | 1
 export type OrderStatus = 0 | 1 | 2 | 3 | 4
+export type CouponStatus = 0 | 1
 
 export interface LoginPayload {
   username: string
@@ -121,6 +122,9 @@ export interface Order {
   order_no: string
   user_id: number
   total_amount: string
+  original_amount: string
+  discount_amount: string
+  coupon_title: string
   status: OrderStatus
   status_text: string
   receiver_name: string
@@ -138,6 +142,36 @@ export interface OrderQuery {
   status?: OrderStatus
   keyword?: string
   user_id?: number
+}
+
+export interface Coupon {
+  id: number
+  title: string
+  amount: string
+  min_order_amount: string
+  total_stock: number
+  issued_count: number
+  start_at: string
+  end_at: string
+  status: CouponStatus
+  claimed: boolean
+  created_at: string
+}
+
+export interface CouponQuery {
+  page?: number
+  size?: number
+  keyword?: string
+  status?: CouponStatus
+}
+
+export interface CouponCreatePayload {
+  title: string
+  amount: string
+  min_order_amount: string
+  total_stock: number
+  start_at: string
+  end_at: string
 }
 
 export interface DashboardOverview {
