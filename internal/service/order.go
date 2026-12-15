@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"mall/pkg/metrics"
 	"mall/pkg/mq"
 	"mall/pkg/stock"
+	"mall/pkg/utils"
 )
 
 // errOrderStateChanged 订单在扫描与取消之间被支付或取消，跳过即可（并发下的正常现象）。
@@ -31,11 +33,12 @@ var errOrderStateChanged = errors.New("订单状态已变化")
 
 // OrderService 订单业务规则，下单与取消都在事务内完成。
 type OrderService struct {
-	db       *gorm.DB
-	orders   repository.OrderRepository
-	carts    repository.CartRepository
-	products repository.ProductRepository
-	cache    *cache.Client
+	db        *gorm.DB
+	orders    repository.OrderRepository
+	carts     repository.CartRepository
+	products  repository.ProductRepository
+	addresses repository.AddressRepository
+	cache     *cache.Client
 	// 库存闸门：Redis 原子占位，只做削峰；nil 表示未启用
 	gate *stock.Gate
 
@@ -66,19 +69,21 @@ func NewOrderService(
 	orders repository.OrderRepository,
 	carts repository.CartRepository,
 	products repository.ProductRepository,
+	addresses repository.AddressRepository,
 	cfg OrderServiceConfig,
 ) *OrderService {
 	s := &OrderService{
-		db:       db,
-		orders:   orders,
-		carts:    carts,
-		products: products,
-		cache:    cfg.Cache,
-		gate:     cfg.Gate,
-		mq:       cfg.MQ,
-		delay:    cfg.Timeout,
-		metrics:  cfg.Metrics,
-		idem:     cfg.Idem,
+		db:        db,
+		orders:    orders,
+		carts:     carts,
+		products:  products,
+		addresses: addresses,
+		cache:     cfg.Cache,
+		gate:      cfg.Gate,
+		mq:        cfg.MQ,
+		delay:     cfg.Timeout,
+		metrics:   cfg.Metrics,
+		idem:      cfg.Idem,
 	}
 	s.mqHealthy.Store(cfg.MQ != nil)
 	return s
@@ -232,17 +237,47 @@ func isStockNotEnough(err error) bool {
 	return false
 }
 
+// resolveReceiver 解析下单收货信息：
+//   - 传了 address_id：按当前用户读取地址并生成快照，忽略请求里的 receiver_*；
+//   - 没传：沿用旧的三个收货字段，缺任何一项返回参数错误（保持老客户端兼容）。
+func (s *OrderService) resolveReceiver(ctx context.Context, userID uint64, req *dto.CreateOrderReq) error {
+	if req.AddressID != nil {
+		address, err := s.addresses.GetByUserAndID(ctx, userID, *req.AddressID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errs.New(errs.CodeAddressNotFound, "")
+			}
+			return errs.Wrap(err, errs.CodeInternal, "查询收货地址失败")
+		}
+		req.ReceiverName = address.ReceiverName
+		req.ReceiverPhone = address.ReceiverPhone
+		req.ReceiverAddress = address.FullAddress()
+		return nil
+	}
+	if strings.TrimSpace(req.ReceiverName) == "" ||
+		strings.TrimSpace(req.ReceiverPhone) == "" ||
+		strings.TrimSpace(req.ReceiverAddress) == "" {
+		return errs.New(errs.CodeInvalidParam, "请填写收货信息或选择收货地址")
+	}
+	return nil
+}
+
 // create 实际下单流程：
-//  1. 校验购物车项归属
-//  2. 按 product_id 升序扣库存（固定加锁顺序，避免死锁）
-//  3. 用数据库当前价格计算总额，不信任客户端
-//  4. 写订单与明细快照，删除已下单的购物车项
+//  1. 解析收货信息（地址快照或请求字段）
+//  2. 校验购物车项归属
+//  3. 按 product_id 升序扣库存（固定加锁顺序，避免死锁）
+//  4. 用数据库当前价格计算总额，不信任客户端
+//  5. 写订单与明细快照，删除已下单的购物车项
 func (s *OrderService) create(
 	ctx context.Context,
 	userID uint64,
 	req dto.CreateOrderReq,
 	idempotencyKey string,
 ) (*model.Order, error) {
+	if err := s.resolveReceiver(ctx, userID, &req); err != nil {
+		return nil, err
+	}
+
 	var (
 		created    *model.Order
 		productIDs []uint64
@@ -564,19 +599,11 @@ func (s *OrderService) Pay(ctx context.Context, userID, id uint64) error {
 			return errs.New(errs.CodeOrderStatusInvalid, "")
 		}
 
-		for _, item := range sortedItems(order.Items) {
-			affected, err := s.products.ConfirmStock(txCtx, item.ProductID, item.Quantity)
-			if err != nil {
-				return errs.Wrap(err, errs.CodeInternal, "确认库存失败")
-			}
-			if affected == 0 {
-				// 锁定库存不足说明数据被外部改动，回滚整笔支付，订单保持待支付
-				logger.L().Error("确认库存失败：锁定数量不足",
-					zap.Uint64("order_id", order.ID), zap.Uint64("product_id", item.ProductID))
-				return errs.New(errs.CodeInternal, "库存数据异常")
-			}
-			productIDs = append(productIDs, item.ProductID)
+		ids, cerr := s.confirmStock(txCtx, order)
+		if cerr != nil {
+			return cerr
 		}
+		productIDs = ids
 		return nil
 	})
 	if err != nil {
@@ -586,6 +613,165 @@ func (s *OrderService) Pay(ctx context.Context, userID, id uint64) error {
 	// locked_stock 与 sales 已变，事务提交后清理商品缓存
 	s.metrics.OrderPaid()
 	s.invalidateProducts(ctx, productIDs)
+	return nil
+}
+
+// confirmStock 把订单占用的锁定库存确认为销量（含已售累加）。
+// 必须在支付事务内调用：任一条失败返回错误，由外层回滚整笔支付。
+func (s *OrderService) confirmStock(txCtx context.Context, order *model.Order) ([]uint64, error) {
+	productIDs := make([]uint64, 0, len(order.Items))
+	for _, item := range sortedItems(order.Items) {
+		affected, err := s.products.ConfirmStock(txCtx, item.ProductID, item.Quantity)
+		if err != nil {
+			return nil, errs.Wrap(err, errs.CodeInternal, "确认库存失败")
+		}
+		if affected == 0 {
+			// 锁定库存不足说明数据被外部改动，回滚整笔支付，订单保持待支付
+			logger.L().Error("确认库存失败：锁定数量不足",
+				zap.Uint64("order_id", order.ID), zap.Uint64("product_id", item.ProductID))
+			return nil, errs.New(errs.CodeInternal, "库存数据异常")
+		}
+		productIDs = append(productIDs, item.ProductID)
+	}
+	return productIDs, nil
+}
+
+// Ship 管理员发货：已支付 → 已发货。
+// 只有已支付订单可以发货；重复发货/未支付订单抛状态错误。
+func (s *OrderService) Ship(ctx context.Context, id uint64) error {
+	order, err := s.orders.GetByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errs.New(errs.CodeOrderNotFound, "")
+		}
+		return errs.Wrap(err, errs.CodeInternal, "查询订单失败")
+	}
+	if order.Status != model.OrderStatusPaid {
+		return errs.New(errs.CodeOrderStatusInvalid, "只有已支付订单可以发货")
+	}
+	// 管理员没有「我的订单」归属，但 CAS 仍带 id + status；这里复用用户侧 CAS，
+	// user_id 取订单自己的值，等价于按 id 做状态迁移，避免再写一份相同 SQL。
+	affected, err := s.orders.UpdateStatusCAS(ctx, order.UserID, id, model.OrderStatusPaid, model.OrderStatusShipped)
+	if err != nil {
+		return errs.Wrap(err, errs.CodeInternal, "发货失败")
+	}
+	if affected == 0 {
+		return errs.New(errs.CodeOrderStatusInvalid, "")
+	}
+	logger.L().Info("订单已发货",
+		zap.Uint64("order_id", id), zap.String("order_no", order.OrderNo))
+	return nil
+}
+
+// ConfirmReceipt 用户确认收货：已发货 → 已完成。只能确认自己的订单。
+func (s *OrderService) ConfirmReceipt(ctx context.Context, userID, id uint64) error {
+	order, err := s.orders.GetByUserAndID(ctx, userID, id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errs.New(errs.CodeOrderNotFound, "")
+		}
+		return errs.Wrap(err, errs.CodeInternal, "查询订单失败")
+	}
+	if order.Status != model.OrderStatusShipped {
+		return errs.New(errs.CodeOrderStatusInvalid, "只有已发货订单可以确认收货")
+	}
+	affected, err := s.orders.UpdateStatusCAS(ctx, userID, id, model.OrderStatusShipped, model.OrderStatusCompleted)
+	if err != nil {
+		return errs.Wrap(err, errs.CodeInternal, "确认收货失败")
+	}
+	if affected == 0 {
+		return errs.New(errs.CodeOrderStatusInvalid, "")
+	}
+	return nil
+}
+
+// HandlePaymentCallback 处理支付网关回调（模拟网关，签名由中间件校验）。
+//
+// 幂等策略：
+//   - 已支付的订单再收到回调 → 直接返回成功，不重复确认库存（网关重试是常态）；
+//   - 并发回调 → MarkPaidByOrderNo 的状态 CAS 只有一方 affected=1；输的一方回滚后
+//     用新读视图回查，确认已支付则同样返回成功，不向网关报错；
+//   - 已取消的订单收到支付成功 → 返回状态错误（需要退款流程，当前未实现），
+//     先让网关/人工看见，而不是静默吞掉。
+//
+// 金额必须与订单一致，否则拒绝——防止网关侧金额被篡改或订单金额不一致时错误入账。
+func (s *OrderService) HandlePaymentCallback(ctx context.Context, req dto.PaymentCallbackReq) error {
+	if req.Status != "SUCCESS" {
+		// 非成功状态只记录，不改状态：网关可能先发 FAILED 再发 SUCCESS
+		logger.L().Info("支付回调非成功状态，忽略",
+			zap.String("order_no", req.OrderNo), zap.String("status", req.Status))
+		return nil
+	}
+	amount, err := utils.ParsePriceYuan(req.Amount)
+	if err != nil {
+		return errs.New(errs.CodeInvalidParam, "回调金额格式非法")
+	}
+
+	var productIDs []uint64
+	err = database.Tx(ctx, s.db, func(txCtx context.Context) error {
+		order, err := s.orders.GetByOrderNo(txCtx, req.OrderNo)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errs.New(errs.CodeOrderNotFound, "")
+			}
+			return errs.Wrap(err, errs.CodeInternal, "查询订单失败")
+		}
+		if order.TotalAmount != amount {
+			logger.L().Warn("支付回调金额不一致",
+				zap.String("order_no", order.OrderNo),
+				zap.Int64("order_amount", order.TotalAmount),
+				zap.Int64("callback_amount", amount))
+			return errs.New(errs.CodePayAmountMismatch, "")
+		}
+		switch order.Status {
+		case model.OrderStatusPending:
+			// 继续走下面的支付迁移
+		case model.OrderStatusPaid, model.OrderStatusShipped, model.OrderStatusCompleted:
+			// 已经支付过（可能已发货/已完成）：网关重试或延迟回调，幂等成功
+			return nil
+		case model.OrderStatusCanceled:
+			return errs.New(errs.CodeOrderStatusInvalid, "订单已取消，不能支付")
+		default:
+			return errs.New(errs.CodeOrderStatusInvalid, "")
+		}
+
+		affected, err := s.orders.MarkPaidByOrderNo(txCtx, req.OrderNo, time.Now())
+		if err != nil {
+			return errs.Wrap(err, errs.CodeInternal, "支付失败")
+		}
+		if affected == 0 {
+			// 并发回调输掉 CAS：交给事务外回查是否已支付。
+			// 不能在事务内回查：REPEATABLE READ 下本事务的快照仍可能看到「待支付」，
+			// 会把网关重试的合法重复回调误报成状态冲突。同时回滚本事务。
+			return errOrderStateChanged
+		}
+		ids, cerr := s.confirmStock(txCtx, order)
+		if cerr != nil {
+			return cerr
+		}
+		productIDs = ids
+		return nil
+	})
+	if errors.Is(err, errOrderStateChanged) {
+		// 新读视图：此时赢得 CAS 的回调已提交，能看到已支付状态则幂等成功
+		latest, gerr := s.orders.GetByOrderNo(ctx, req.OrderNo)
+		switch {
+		case gerr == nil && model.IsPaidStatus(latest.Status):
+			return nil
+		case gerr != nil:
+			return errs.Wrap(gerr, errs.CodeInternal, "查询订单失败")
+		default:
+			return errs.New(errs.CodeOrderStatusInvalid, "")
+		}
+	}
+	if err != nil {
+		return err
+	}
+
+	if len(productIDs) > 0 {
+		s.metrics.OrderPaid()
+		s.invalidateProducts(ctx, productIDs)
+	}
 	return nil
 }
 

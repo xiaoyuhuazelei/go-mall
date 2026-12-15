@@ -43,7 +43,7 @@ internal/dto            请求/响应结构体与 binding 校验；金额在此�
 internal/repository     数据访问接口 + GORM 实现（只写 SQL，不做业务判断）
 internal/service        业务规则、事务边界、领域错误
 internal/controller     HTTP 参数绑定、调用 service、统一响应封装
-internal/middleware     request_id / 访问日志 / panic 恢复 / CORS / JWT 鉴权
+internal/middleware     request_id / 访问日志 / panic 恢复 / CORS / JWT 鉴权 / 限流 / 支付回调验签
 internal/router         路由注册与 controller 注入
 pkg/logger              zap 初始化与全局访问
 pkg/errs                业务错误码、BizError、业务码 → HTTP 状态映射
@@ -54,11 +54,12 @@ pkg/mq                  RocketMQ 生产者/消费者封装、延迟档位映射
 pkg/stock               库存准入闸门：Redis 原子占位、释放、对账同步
 pkg/idem                下单幂等键：Redis 抢占/回填/释放，MySQL 唯一索引兜底
 pkg/ratelimit           接口限流：Redis 令牌桶（登录/注册按 IP、下单按用户）
+pkg/pay                 支付回调签名：HMAC-SHA256 计算与校验（时间戳窗口）
 pkg/metrics             Prometheus 指标：registry、collector、/metrics handler
 pkg/ctxdata             从 gin.Context 取 user_id 等上下文值
 pkg/utils               JWT、价格转换等工具
 deploy                  docker-compose、初始化 SQL、RocketMQ 配置与 Nginx 网关配置
-scripts                 db-init / smoke / load / mq-test / reset（TypeScript + ts-node）
+scripts                 db-init / smoke / load / mq-test / idem-test / ratelimit-test / pay-test / address-test（TypeScript + ts-node）
 admin                   Vue 3 + TypeScript + Element Plus 管理后台
 mall-web                Vue 3 + TypeScript + Vite + Pinia 用户商城前端
 ```
@@ -104,7 +105,8 @@ HTTP 请求
 | 1xxxx | 通用 | 10000 内部错误、10001 参数错误、10003 未登录、10004 无权限、10005 限流 |
 | 2xxxx | 用户 / 鉴权 | 20001 用户不存在、20002 用户名已存在、20003 密码错误、20004 token 失效 |
 | 3xxxx | 分类 / 商品 | 30005 商品不存在、30006 价格非法、30007 库存非法、30008 分类层级超限 |
-| 4xxxx | 购物车 / 订单 | 40001 购物车项不存在、40003 订单不存在、40004 库存不足、40005 已下架、40006 状态不允许、40007 购物车为空 |
+| 4xxxx | 购物车 / 订单 / 地址 | 40001 购物车项不存在、40003 订单不存在、40004 库存不足、40005 已下架、40006 状态不允许、40007 购物车为空、40008 幂等请求处理中、40009 收货地址不存在 |
+| 5xxxx | 支付回调 | 50001 验签失败（401）、50002 金额与订单不一致（400） |
 
 业务码到 HTTP 状态的映射集中在 `errs.HTTPStatus`，例如：
 
@@ -319,14 +321,23 @@ UPDATE products SET stock = stock + ?, locked_stock = locked_stock - ?
 ### 8.4 订单状态机
 
 ```text
-pending(0) ──支付──▶ paid(1)
+pending(0) ──支付──▶ paid(1) ──管理员发货──▶ shipped(3) ──用户确认收货──▶ completed(4)
     │
     └──取消 / 超时──▶ canceled(2)
 ```
 
+| 迁移 | 触发 | 接口 | 规则 |
+| --- | --- | --- | --- |
+| 0 → 1 | 用户模拟支付 / 网关回调 | `POST /orders/:id/pay`、`POST /payments/callback` | 只有待支付可支付，写 `paid_at`，锁定库存转销量 |
+| 0 → 2 | 用户取消 / 超时任务 | `POST /orders/:id/cancel`、MQ 消费 | 只有待支付可取消，释放锁定库存 |
+| 1 → 3 | 管理员发货 | `POST /admin/orders/:id/ship` | 管理员组（Auth + RequireAdmin），只有已支付可发货 |
+| 3 → 4 | 用户确认收货 | `POST /orders/:id/confirm` | 只能确认自己的订单，只有已发货可确认 |
+
 - 状态迁移一律 CAS：`UPDATE orders SET status=? WHERE id=? AND user_id=? AND status=?`；
-- 影响行数为 0 → `40006` / HTTP 409，天然防重复支付、重复取消、重复回补库存；
-- `canceled`/`paid` 是终态，没有反向迁移。
+- 影响行数为 0 → `40006` / HTTP 409，天然防重复支付、重复取消、重复发货、重复确认收货；
+- 发货不用单独 SQL：Service 用订单自己的 `user_id` 复用 `UpdateStatusCAS`（等价于按 id + status 迁移），管理员身份已在 `RequireAdmin` 校验；
+- `canceled` / `completed` 是终态，没有反向迁移；退货/退款是另一条流程（未实现）；
+- 发货/收货只改 `status`，未单独记录 `shipped_at` / `completed_at`（`updated_at` 有变更时间）；真实场景应补时间戳与物流单号。
 
 ### 8.5 订单超时取消（RocketMQ + 扫表兜底）
 
@@ -542,7 +553,7 @@ if tokens >= 1 then tokens = tokens - 1; allowed = 1 end
 **参数怎么定**：`burst` 决定瞬时容忍度。压测脚本 20 并发，所以 `order_burst` 必须 ≥ 20，
 否则会看到「限流把压测挡住」的假故障。
 
-指标：`mall_ratelimit_rejected_total{scope="login|order"}`。
+指标：`mall_ratelimit_rejected_total{scope="login|register|order"}`。
 
 ### 8.9 分类树（Phase 5）
 
@@ -598,6 +609,61 @@ if tokens >= 1 then tokens = tokens - 1; allowed = 1 end
 N 个测试账号，脚本内部遇 429 会等待重试）。指标 `mall_ratelimit_rejected_total{scope="register"}`。
 
 **已知边界**：只做了两种角色，没有权限点/租户；超管授予仍是 SQL 操作，未做后台用户管理页。
+
+### 8.11 支付网关回调（Phase 7，模拟网关）
+
+真实支付是「客户端跳转 → 支付平台 → 平台异步回调商户」。本项目不接第三方，但把回调这一半按真实约束做全：
+
+**接口**：`POST /api/v1/payments/callback`，不登录（网关没有用户身份），鉴权靠签名中间件。
+
+**签名**（`pkg/pay`）：
+
+```text
+X-Pay-Timestamp: 10 位 unix 秒
+X-Pay-Signature: hex(HMAC-SHA256(secret, timestamp + "." + rawBody))
+```
+
+- 必须对 **raw body** 验签：JSON 反序列化再序列化后字段顺序/空格都可能变，不能拿结构体回拼；
+- 中间件读完 raw body 后用 `io.NopCloser(bytes.NewReader(raw))` 放回去，Controller 才能正常绑定；
+- 时间戳进入签名并校验 `max_skew`（默认 5m），过期报文按重放拒绝；时间戳与 `now` 双向比较，容忍网关时钟略快；
+- 签名比较用 `hmac.Equal`（常数时间），不自己写逐字节比较；报文上限 1 MiB，避免验签前被大包打爆内存；
+- 失败返回 `401 / 50001`，中间件里的 `response.Fail` 自带 `AbortWithStatusJSON`，不会继续进入 Controller。
+
+**回调处理**（`OrderService.HandlePaymentCallback`）：
+
+| 情况 | 行为 |
+| --- | --- |
+| 金额与订单 `total_amount` 不一致 | `400 / 50002`，订单不变（金额先于状态校验） |
+| 订单已支付 / 已发货 / 已完成（网关重试或延迟回调） | 直接返回 200，不重复确认库存 |
+| 并发重复回调 | `MarkPaidByOrderNo` 的行级 CAS 只有一方 `affected=1`；输的一方回滚事务、用新读视图回查，已支付则同样返回 200 |
+| 订单已取消 | `409 / 40006`，留给退款/人工流程（不静默吞掉） |
+| 订单不存在 | `404 / 40003` |
+| `status != SUCCESS` | 200 忽略（网关可能先发 FAILED 再发 SUCCESS） |
+
+**为什么重复回调必须返回成功**：网关重试是常态，返回 4xx/5xx 会让它一直重试；订单已支付说明这件事已经做完了，
+返回成功是最准确的答复。副作用（确认库存 `locked_stock → sales`、清缓存、`mall_order_paid_total`）
+只在真正发生状态迁移的那一次执行。
+
+**并发重复回调的隔离级别坑**：CAS 输掉的那一方在 `REPEATABLE READ` 事务里回查，快照可能仍看到「待支付」，
+把合法重试误报成 `409`。所以输掉 CAS 时先回滚事务、在事务外用新读视图回查：已是已支付就返回 200。
+时间轴上，UPDATE 会等赢得方提交后才返回 `affected=0`，所以这个回查能看到已支付。
+
+**与 `POST /orders/:id/pay` 的关系**：后者是前端「模拟支付」按钮，校验订单归属；回调面向网关，按 `order_no` 查订单、
+不校验归属。两者复用同一个 `confirmStock`（CAS 在各自方法里），保证「已支付才能确认库存」且只确认一次。
+
+**已知边界**：没有 `payments` 流水表、没有退款回调、没有对账任务；真实场景还应落 `trade_no`、做日终对账与重复支付检测。
+
+### 8.12 收货地址簿（C1）
+
+- 表 `user_addresses`：`user_id` 归属、收货人/手机、省市区、详细地址、`is_default`；所有查询与写入都带 `user_id` 条件，越权统一返回 `404 / 40009`，不暴露地址是否存在；
+- 接口：`GET/POST /addresses`、`PUT/DELETE /addresses/:id`、`PATCH /addresses/:id/default`，全部需要登录；
+- 规则：
+  - 第一条地址自动默认；`is_default` 只表示「设为默认」的意图，编辑默认地址传 `false` 不会取消默认，避免出现无默认状态；
+  - 设置默认在同一事务内先清旧默认（`is_default=0`）再设当前为 1；删除默认地址时，同一事务内把最近更新的一条提升为默认；
+  - 每用户最多 20 条；省市区可选，拼出的单行地址必须 ≤ 200 字（与 `orders.receiver_address` 对齐）；
+- 下单：`POST /orders` 新增可选 `address_id`；传了就用当前用户的地址快照填充 `receiver_*`（请求里的 `receiver_*` 被忽略），不传沿用旧字段；两种都没给返回 `400 / 10001`；
+- 快照 vs 外键：订单保存收货信息副本而不是 `address_id` 外键——地址可能被删除或修改，历史订单必须保留当时的信息，代价是少量冗余；
+- 已知边界：没有省市区字典/行政区划校验、没有地址去重与导入，前端只提供简单表单。
 
 ## 9. 配置体系
 
@@ -688,13 +754,15 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 
 | 脚本 / 命令 | 覆盖内容 | 耗时 |
 | --- | --- | --- |
-| `go test ./...` | 单元测试：幂等键、库存闸门、限流令牌桶（miniredis），分类树/子树展开、价格与延迟档位等纯函数 | 秒级 |
+| `go test ./...` | 单元测试：幂等键、库存闸门、限流令牌桶（miniredis），分类树/子树展开、支付回调签名、价格与延迟档位等纯函数 | 秒级 |
 | `scripts/db-init.ts` | 幂等导入 SQL（可重复执行） | 秒级 |
-| `scripts/smoke.ts` | 73 项端到端断言：鉴权/分页/缓存/购物车/订单 | ~10s |
+| `scripts/smoke.ts` | 81 项端到端断言：鉴权/分页/缓存/购物车/订单/支付/发货/确认收货 | ~10s |
 | `scripts/mq-test.ts` | 超时取消、幂等、支付不误取消 | ~2.5min |
 | `scripts/load.ts` | 并发下单防超卖（N 并发抢 M 库存） | 秒级 |
 | `scripts/idem-test.ts` | 幂等键：10 并发同 key 只出 1 单、库存只减 1、重放同 id | 秒级 |
 | `scripts/ratelimit-test.ts` | 限流：登录按 IP、下单按用户，burst 之后 429 / 10005、`Retry-After`、`X-RateLimit-Remaining` | ~10s |
+| `scripts/pay-test.ts` | 支付回调：错误签名/过期时间戳/篡改报文 401、金额不一致 400、重复回调幂等、已取消订单 409 | 秒级 |
+| `scripts/address-test.ts` | 收货地址：CRUD、默认切换、越权 404、上限 20、用地址下单快照、删地址不影响历史订单 | 秒级 |
 
 ## 13. 部署
 
@@ -730,15 +798,15 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 
 ### 13.2 用户商城前端
 
-`mall-web/` 是独立的 Vue 3 + TypeScript + Vite + Pinia + Vue Router + Axios 工程，不参与 Go 模块构建；调用既有 C 端接口，不新增收藏、地址簿、修改个人资料等后端能力。详细说明见 [mall-web/README.md](../mall-web/README.md)。
+`mall-web/` 是独立的 Vue 3 + TypeScript + Vite + Pinia + Vue Router + Axios 工程，不参与 Go 模块构建；调用既有 C 端接口，不新增收藏、修改个人资料等后端能力。详细说明见 [mall-web/README.md](../mall-web/README.md)。
 
-- 页面：首页、全部商品（分类/搜索/价格/排序/分页）、商品详情、购物车、确认订单、订单列表/详情、登录注册、个人中心；
+- 页面：首页、全部商品（分类/搜索/价格/排序/分页）、商品详情、购物车、确认订单、订单列表/详情、收货地址管理、登录注册、个人中心；
 - 接口：商品与分类为公开接口；购物车、订单、个人资料需要登录；下单支持 `Idempotency-Key`，网络失败重试时前端复用同一 key；
 - 订单列表接口暂不返回商品明细，因此列表展示订单号、状态、金额与收货信息；商品明细在 `GET /orders/:id` 的详情页展示；
 - 视觉：奶油底色 + 朱红/琥珀点缀、衬线标题、自绘商品封面占位图、移动优先底部导航；不使用 Element Plus，避免与管理后台共用外观；
 - 开发：Vite 端口 `5174`，开发服务器使用根路径，`/api` 代理到 `127.0.0.1:8080`；本地 `start-dev` 脚本只让当前进程使用 nvm 的 Node 22.10.0；
 - 生产：`mall-build` 使用 Node 20 构建 `mall-web/dist`（base=`/mall/`）写入 `mall-dist` 卷后退出，独立 `nginx` 只读挂载到 `/usr/share/nginx/html/mall`；
-- 会话：JWT 存 `localStorage`，401 清理会话并带着当前地址回到登录页；收货信息只在 `sessionStorage` 做结算草稿。
+- 会话：JWT 存 `localStorage`，401 清理会话并带着当前地址回到登录页；结算优先选择地址簿，`sessionStorage` 只保存手动填写的结算草稿。
 
 ### 13.3 Nginx 网关
 
@@ -756,12 +824,12 @@ Nginx 不再打进 `admin` 或 `mall-web` 镜像，而是作为独立的 `nginx:
 | --- | --- | --- |
 | 库存高并发 | Redis 准入闸门 + MySQL 条件更新，闸门故障自动 fail-open | 已落地（2026-12-14）；后续可按商品做热点分级 |
 | 消息可靠性 | MQ 只做加速，失败降级扫表 | 可加本地消息表保证"必达"，当前不需要 |
-| 幂等 | 订单 CAS + `Idempotency-Key`（Redis 抢占 + 唯一索引兜底） | 可推广到支付/取消等写接口 |
+| 幂等 | 订单 CAS + `Idempotency-Key`（Redis 抢占 + 唯一索引兜底） | 支付回调已补签名/时间窗/状态 CAS；取消靠 CAS 天然幂等 |
 | 用户通知 | 超时取消不发通知 | 后续可加站内信/MQ 事件 |
 | 监控 | Prometheus 指标已接入（HTTP/缓存/订单/闸门/对账/MQ） | 可加告警规则与 Grafana 面板 |
 | 分类 | 树形（邻接表 + 3 级上限 + 防环），商品支持按父分类筛选（含子分类） | 已落地（2026-12-15）；可按需支持多级分类导航 |
-| 支付 | 模拟支付 | 真实场景需对接支付回调 + 对账 |
-| 用户商城 | 已覆盖浏览/搜索/购物车/结算/订单/账号；收藏、地址簿、个人资料编辑未实现，复用既有接口 | 如需收藏/地址簿，先补后端接口与表 |
+| 支付 | 模拟支付 + 模拟网关回调（HMAC 验签、时间戳防重放、金额核对、重复回调幂等） | 已落地（2026-12-15）；真实场景需支付流水表、退款回调与日终对账 |
+| 用户商城 | 已覆盖浏览/搜索/购物车/结算/地址簿/订单/账号；收藏、个人资料编辑未实现 | 如需收藏/资料编辑，先补后端接口与表 |
 | 权限 | 用户 / 管理员两级，管理接口实时查库校验，注册只产生普通用户 | 已落地（2026-12-15）；管理后台已覆盖商品/分类/订单/用户，可继续扩展细粒度权限点 |
 
 ## 15. 变更记录
@@ -790,6 +858,9 @@ Nginx 不再打进 `admin` 或 `mall-web` 镜像，而是作为独立的 `nginx:
 | 2026-12-15 | 部署 | `/api/` 改为 upstream `mall_api`，默认轮询 `app1` / `app2`；Nginx 依赖两个后端实例已启动 |
 | 2026-12-15 | 用户商城 | 新增 `mall-web/`：首页、分类搜索、商品详情、购物车、结算下单、订单、登录注册与个人中心；自定义奶油/朱红商城视觉，复用既有 C 端接口 |
 | 2026-12-15 | 部署 | 新增一次性 `mall-build`（Node 20，base=`/mall/`）与 `mall-dist` 卷；Nginx 同时等待 `admin-build`、`mall-build`，移除 `/mall/` 占位挂载 |
+| 2026-12-15 | 支付 | 新增模拟支付网关回调 `POST /payments/callback`：HMAC-SHA256 验签 + 时间戳防重放 + 金额核对，重复/并发回调幂等，`pkg/pay` 单元测试与 `pay-test.ts` |
+| 2026-12-15 | 订单 | 状态机补全为 0→1→3→4：新增管理员发货 `POST /admin/orders/:id/ship` 与用户确认收货 `POST /orders/:id/confirm`，全部 CAS；管理后台订单页加发货按钮，用户商城加确认收货与状态筛选/徽标，仪表盘统计与销售额纳入已发货/已完成 |
+| 2026-12-15 | 地址簿 | 新增 `user_addresses`（`009_user_address.sql`）与地址 CRUD/默认切换接口；下单支持可选 `address_id` 生成收货快照；mall-web 增加地址管理页与结算地址选择；新增 `address-test.ts`（24 项） |
 
 ## 16. 新增功能时的更新清单
 

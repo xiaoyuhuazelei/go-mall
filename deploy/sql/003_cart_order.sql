@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `user_id`          BIGINT UNSIGNED NOT NULL                COMMENT '下单用户',
   `idempotency_key`  VARCHAR(64)              DEFAULT NULL   COMMENT '客户端幂等键，同一用户内唯一',
   `total_amount`     BIGINT UNSIGNED NOT NULL DEFAULT 0      COMMENT '总金额，单位：分',
-  `status`           TINYINT         NOT NULL DEFAULT 0      COMMENT '0 待支付 1 已支付 2 已取消',
+  `status`           TINYINT         NOT NULL DEFAULT 0      COMMENT '0 待支付 1 已支付 2 已取消 3 已发货 4 已完成',
   `receiver_name`    VARCHAR(32)     NOT NULL                COMMENT '收货人',
   `receiver_phone`   VARCHAR(20)     NOT NULL                COMMENT '联系电话',
   `receiver_address` VARCHAR(200)    NOT NULL                COMMENT '收货地址',

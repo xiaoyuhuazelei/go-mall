@@ -27,8 +27,14 @@ npm install
 # ③ 建表：启动容器 + 按序导入 deploy/sql/*.sql（幂等，可重复执行）
 npx ts-node --transpile-only db-init.ts
 
-# ④ 冒烟测试：注册→登录→鉴权→分类→商品→缓存→上下架→购物车→下单→取消→支付→清理
+# ④ 冒烟测试：注册→登录→鉴权→分类→商品→缓存→上下架→购物车→下单→支付→发货→确认收货→取消→清理
 npx ts-node --transpile-only smoke.ts
+
+# ⑤ 支付回调：签名校验、金额校验、重复回调幂等
+npx ts-node --transpile-only pay-test.ts
+
+# ⑥ 收货地址：CRUD、默认切换、越权、地址快照
+npx ts-node --transpile-only address-test.ts
 ```
 
 期望最后一行输出：
@@ -37,9 +43,9 @@ npx ts-node --transpile-only smoke.ts
 全部通过：N 项检查
 ```
 
-> N 随脚本演进变化，当前 73 项。
+> N 随脚本演进变化：smoke 当前 81 项、pay-test 17 项、address-test 24 项。
 
-> **管理接口需要管理员角色**。smoke / load / idem-test 会用 `docker exec` 执行
+> **管理接口需要管理员角色**。smoke / load / idem-test / pay-test / address-test 会用 `docker exec` 执行
 > `UPDATE users SET role=1 WHERE username='...'` 给自己注册的卖家账号授权（生产由运维执行同样的 SQL）。
 > 所以脚本机器上要能访问 MySQL 容器；容器名/账号密码可用 `--mysql-container`、`--mysql-user`、
 > `--mysql-password`、`--mysql-db` 调整，默认 `mall-mysql` / `root` / `123456` / `mall`。
@@ -74,6 +80,8 @@ npm run smoke        # 等价于 npx ts-node --transpile-only smoke.ts
 npm run mq-test      # 等价于 npx ts-node --transpile-only mq-test.ts
 npm run idem-test    # 幂等键：并发同 key 只生成一笔订单
 npm run ratelimit-test  # 限流：burst 之后返回 429
+npm run pay-test     # 支付回调：验签、金额校验、重复回调幂等
+npm run address-test # 收货地址：CRUD、默认切换、越权、地址快照
 npm run reset -- --yes   # 清库（数据库 + Redis + RocketMQ）
 npm run typecheck    # tsc --noEmit，做完整类型检查
 ```
@@ -313,3 +321,81 @@ npx ts-node --transpile-only ratelimit-test.ts --login-burst 10 --order-burst 50
    所以跑之前别手动狂点登录，否则第一次断言可能是 429；
 2. 下单测试用的是「必然业务失败」的空购物车请求（`cart_item_ids: [999999]`），只验证限流计数，不会产生订单数据；
 3. 整轮大约 10 秒，主要花在等两个桶回满。
+
+---
+
+## 十一、支付回调测试（pay-test.ts）
+
+模拟支付网关回调，验证「签名、金额、幂等」三件事：
+
+```powershell
+cd scripts
+npx ts-node --transpile-only pay-test.ts
+```
+
+前置：服务已启动；脚本会用 `docker exec` 给卖家授管理员（创建商品用），
+并需要 `--callback-secret` 与 `config.yaml` 的 `payment.callback_secret` 一致（默认 `mall-dev-pay-secret`）。
+
+断言（共 17 项）：
+
+| 场景 | 预期 |
+| --- | --- |
+| 错误密钥签名 | `401 / 50001`，订单仍待支付 |
+| 时间戳超过 `max_skew`（1 小时前） | `401 / 50001`，按重放拒绝 |
+| 报文被篡改但沿用原签名 | `401 / 50001` |
+| 金额与订单不一致（0.01 vs 12.50） | `400 / 50002`，订单仍待支付 |
+| 合法成功回调 | `200`，订单变已支付并写入 `paid_at` |
+| 支付后可售库存 | 保持不变（下单时已扣，支付只做 locked→sales） |
+| 同一报文重复回调 | `200`，库存不重复确认（幂等） |
+| 管理员发货（1→3）后收到延迟回调 | 仍 `200` 幂等成功（已发货/已完成也属于已支付） |
+| 未知订单号 | `404 / 40003` |
+| 已取消订单收到支付成功 | `409 / 40006` |
+
+说明：
+
+1. 签名是 `hex(HMAC-SHA256(secret, timestamp + "." + rawBody))`，时间戳放请求头 `X-Pay-Timestamp`，
+   签名放 `X-Pay-Signature`；必须先签原始字节，否则 JSON 重新序列化后无法验签；
+2. 重复回调返回 200 是刻意的：网关重试是常态，只有「已取消订单收到支付成功」才返回错误，留给人工/退款流程；
+3. 改过配置就跑：
+
+```powershell
+npx ts-node --transpile-only pay-test.ts --callback-secret "your-secret"
+```
+
+---
+
+## 十二、收货地址测试（address-test.ts）
+
+覆盖地址簿 CRUD、默认地址规则、越权隔离与下单地址快照：
+
+```powershell
+cd scripts
+npx ts-node --transpile-only address-test.ts
+```
+
+前置：已执行 `db-init.ts`（会自动导入 `009_user_address.sql`）、服务已启动；
+脚本会用 `docker exec` 给卖家授管理员（创建商品用），跑完清理测试商品/分类与地址。
+
+断言（共 24 项）：
+
+| 场景 | 预期 |
+| --- | --- |
+| 未登录访问地址列表 | `401 / 10003` |
+| 手机号格式错误 / 缺少详细地址 | `400 / 10001` |
+| 创建第一条地址 | 自动成为默认 |
+| 创建第二条并指定默认 | 旧默认被取消，列表默认地址在前 |
+| `PATCH .../default` 切换默认 | 列表顺序与默认标记更新 |
+| 编辑当前默认地址且 `is_default=false` | 默认身份保留；编辑内容生效 |
+| 批量创建到 20 条后再建第 21 条 | `400 / 10001` |
+| 编辑/设默认/删除别人的地址 | `404 / 40009` |
+| 不传 `address_id` 也不传 `receiver_*` 下单 | `400 / 10001` |
+| 用别人的 `address_id` 下单 | `404 / 40009` |
+| 用地址下单（请求里故意带错误 `receiver_*`） | 收货信息来自地址快照 |
+| 删除默认地址 | 剩余地址中最近更新的一条被提升为默认 |
+| 删除地址后查询历史订单 | 收货快照不变 |
+
+说明：
+
+1. `is_default` 在编辑接口里只表示「设为默认」；传 `false` 不会取消默认，避免用户陷入「没有默认地址」状态；
+2. 地址保存为订单快照而不是外键：修改/删除地址都不影响历史订单；
+3. 前端地址管理页在 `/mall/` 的「个人中心 → 收货地址」，结算页会预选默认地址，也可切换为手动填写。

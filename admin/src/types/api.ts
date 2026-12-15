@@ -15,7 +15,7 @@ export interface PageResult<T> {
 export type UserStatus = 0 | 1
 export type UserRole = 0 | 1
 export type ProductStatus = 0 | 1
-export type OrderStatus = 0 | 1 | 2
+export type OrderStatus = 0 | 1 | 2 | 3 | 4
 
 export interface LoginPayload {
   username: string
@@ -151,6 +151,8 @@ export interface DashboardOverview {
   order_pending: number
   order_paid: number
   order_canceled: number
+  order_shipped: number
+  order_completed: number
   sales_amount: string
   today_order_total: number
   today_sales_amount: string

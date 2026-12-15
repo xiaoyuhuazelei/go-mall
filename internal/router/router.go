@@ -1,6 +1,8 @@
 package router
 
 import (
+	"time"
+
 	"github.com/gin-gonic/gin"
 
 	"mall/internal/controller"
@@ -21,6 +23,7 @@ type Handlers struct {
 	Products   *controller.ProductController
 	Cart       *controller.CartController
 	Orders     *controller.OrderController
+	Addresses  *controller.AddressController
 	Dashboard  *controller.DashboardController
 }
 
@@ -35,6 +38,10 @@ type Options struct {
 	LoginLimit    ratelimit.Rule
 	RegisterLimit ratelimit.Rule
 	OrderLimit    ratelimit.Rule
+
+	// 支付回调签名：PaymentSecret 为空时回调路由不注册
+	PaymentSecret  string
+	PaymentMaxSkew time.Duration
 }
 
 // orderLimitKey 已登录按用户限流；取不到用户（理论上不会发生）退回按 IP。
@@ -85,6 +92,18 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 			}), h.Auth.Login)
 		}
 
+		// ===== 支付网关回调 =====
+		// 不登录：网关没有用户身份，靠签名 + 时间戳窗口鉴权。
+		if opts.PaymentSecret != "" {
+			payments := v1.Group("/payments")
+			{
+				payments.POST("/callback",
+					middleware.PaySignature(opts.PaymentSecret, opts.PaymentMaxSkew),
+					h.Orders.PayCallback,
+				)
+			}
+		}
+
 		users := v1.Group("/users")
 		{
 			// 注册按 IP 限流：挡住批量注册/撞库
@@ -122,6 +141,13 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 			authorized.DELETE("/cart/items/:id", h.Cart.Remove)
 			authorized.DELETE("/cart", h.Cart.Clear)
 
+			// 收货地址：全部按当前用户隔离，归属校验在 Service 里做
+			authorized.GET("/addresses", h.Addresses.List)
+			authorized.POST("/addresses", h.Addresses.Create)
+			authorized.PUT("/addresses/:id", h.Addresses.Update)
+			authorized.DELETE("/addresses/:id", h.Addresses.Delete)
+			authorized.PATCH("/addresses/:id/default", h.Addresses.SetDefault)
+
 			// 下单按用户限流：防连点，同时不误伤正常的并发用户
 			authorized.POST("/orders", middleware.RateLimit(middleware.RateLimitOptions{
 				Limiter: opts.Limiter,
@@ -133,6 +159,7 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 			authorized.GET("/orders", h.Orders.List)
 			authorized.GET("/orders/:id", h.Orders.Get)
 			authorized.POST("/orders/:id/cancel", h.Orders.Cancel)
+			authorized.POST("/orders/:id/confirm", h.Orders.ConfirmReceipt)
 			authorized.POST("/orders/:id/pay", h.Orders.Pay)
 		}
 
@@ -145,6 +172,7 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 			admin.GET("/admin/products", h.Products.AdminList)
 			admin.GET("/admin/orders", h.Orders.AdminList)
 			admin.GET("/admin/orders/:id", h.Orders.AdminGet)
+			admin.POST("/admin/orders/:id/ship", h.Orders.Ship)
 
 			admin.GET("/users", h.Users.List)
 			admin.GET("/users/:id", h.Users.Get)

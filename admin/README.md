@@ -10,7 +10,7 @@
 - 数据概览：用户/商品/订单统计、销售额、今日数据、订单状态分布、最近订单、快捷入口
 - 商品管理：关键词/分类/状态筛选，价格与库存展示，新增、编辑、上下架、删除
 - 分类管理：最多 3 级分类树，新增、编辑、移动父分类、启停、删除
-- 订单管理：订单列表、状态筛选、详情抽屉、商品快照明细
+- 订单管理：订单列表、状态筛选（待支付/已支付/已发货/已完成/已取消）、发货、详情抽屉、商品快照明细
 - 用户管理：用户筛选、启用/禁用、授予/取消管理员角色
 - 防护：当前登录管理员不能在界面上禁用或降级自己，后端同样做保护
 - 会话：token 存 `localStorage`，401 自动清理并跳转登录页
@@ -57,8 +57,8 @@ go run ./cmd/api -config config/config.yaml
 
 ```powershell
 cd admin
-npm install
-npm run dev
+npm.cmd install
+npm.cmd run dev
 ```
 
 打开 <http://localhost:5173>，使用上面的管理员账号登录。
@@ -85,7 +85,7 @@ $env:MALL_ADMIN_NODE_VERSION = '20.19.5'
 .\start-dev.cmd
 ```
 
-脚本会优先使用环境变量 `NVM_HOME`，否则回退到 `%APPDATA%\nvm`。首次运行且没有 `node_modules` 时会自动执行 `npm install`。如果 PowerShell 执行策略禁止直接运行 `.ps1`，请使用上面的 `.cmd` 包装器；也可以显式绕过：
+脚本会优先使用环境变量 `NVM_HOME`，否则回退到 `%APPDATA%\nvm`。首次运行且没有 `node_modules` 时会自动执行 `npm install`。脚本固定调用 `npm.cmd`；如果直接运行 `npm` 时提示 `npm.ps1` 被执行策略拦截，改用 `npm.cmd run ...` 即可，不需要修改执行策略。如果 PowerShell 执行策略禁止直接运行 `.ps1`，请使用上面的 `.cmd` 包装器；也可以显式绕过：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\start-dev.ps1 dev
@@ -100,11 +100,11 @@ VITE_API_PROXY_TARGET=http://127.0.0.1:8080
 
 ## 常用脚本
 
-```bash
-npm run dev        # 开发服务器，默认 5173（根路径）
-npm run typecheck  # vue-tsc 类型检查
-npm run build      # 类型检查 + 生产构建，产物在 dist/（base /admin/）
-npm run preview    # 预览 dist/（默认路径 /admin/）
+```powershell
+npm.cmd run dev        # 开发服务器，默认 5173（根路径）
+npm.cmd run typecheck  # vue-tsc 类型检查
+npm.cmd run build      # 类型检查 + 生产构建，产物在 dist/（base /admin/）
+npm.cmd run preview    # 预览 dist/（默认路径 /admin/）
 ```
 
 ## 页面与接口
@@ -115,7 +115,7 @@ npm run preview    # 预览 dist/（默认路径 /admin/）
 | 数据概览 | `/dashboard` | `GET /api/v1/admin/dashboard` |
 | 商品管理 | `/products` | `GET /api/v1/admin/products`，商品 CRUD、`PATCH /api/v1/products/:id/status` |
 | 分类管理 | `/categories` | `GET /api/v1/categories/tree`，分类 CRUD |
-| 订单管理 | `/orders` | `GET /api/v1/admin/orders`、`GET /api/v1/admin/orders/:id` |
+| 订单管理 | `/orders` | `GET /api/v1/admin/orders`、`GET /api/v1/admin/orders/:id`、`POST /api/v1/admin/orders/:id/ship` |
 | 用户管理 | `/users` | `GET /api/v1/users`、`PATCH /api/v1/users/:id/status`、`PATCH /api/v1/users/:id/role` |
 
 管理端读取接口统一由 `RequireAdmin` 中间件保护。角色不写入 JWT，而是在每次请求中查库校验，所以授予/取消管理员、禁用账号会立即生效。

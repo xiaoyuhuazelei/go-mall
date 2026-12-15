@@ -16,6 +16,8 @@ const fallbackText: Record<OrderStatus, string> = {
   0: '待支付',
   1: '已支付',
   2: '已取消',
+  3: '已发货',
+  4: '已完成',
 }
 const label = computed(() => props.text || fallbackText[props.status] || '未知状态')
 </script>
@@ -51,5 +53,15 @@ const label = computed(() => props.text || fallbackText[props.status] || '未知
 .status-badge--canceled {
   color: #766b61;
   background: #ece7df;
+}
+
+.status-badge--shipped {
+  color: #1f4f8a;
+  background: #dbe8fb;
+}
+
+.status-badge--completed {
+  color: #4b3a86;
+  background: #e7e0f8;
 }
 </style>

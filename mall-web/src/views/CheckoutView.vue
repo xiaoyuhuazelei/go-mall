@@ -8,6 +8,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError, getErrorMessage } from '@/api/http'
 import { orderApi } from '@/api/orders'
+import { addressApi } from '@/api/addresses'
 import AppIcon from '@/components/AppIcon.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import LoadingBlock from '@/components/LoadingBlock.vue'
@@ -16,7 +17,7 @@ import { loadCheckoutDraft, saveCheckoutDraft } from '@/utils/checkoutDraft'
 import { clearIdempotencyKey, getOrCreateIdempotencyKey } from '@/utils/idempotency'
 import { useCartStore } from '@/stores/cart'
 import { useToastStore } from '@/stores/toast'
-import type { CartItem } from '@/types/api'
+import type { Address, CartItem } from '@/types/api'
 import { formatPrice } from '@/utils/format'
 
 const route = useRoute()
@@ -35,6 +36,13 @@ const idempotencyKey = ref(getOrCreateIdempotencyKey())
 
 const receiver = reactive(loadCheckoutDraft())
 const remark = ref('')
+
+// 地址簿：选中某条地址时用 address_id 下单；选「手动填写」时回落原来的表单校验。
+const addresses = ref<Address[]>([])
+const selectedAddressId = ref(0)
+const chosenAddress = computed(
+  () => addresses.value.find((item) => item.id === selectedAddressId.value) || null,
+)
 
 const fieldErrors = reactive({
   receiver_name: '',
@@ -55,6 +63,10 @@ function parseItemIds(value: unknown): number[] {
     if (Number.isInteger(id) && id > 0) ids.add(id)
   })
   return [...ids]
+}
+
+function fullAddress(address: Address): string {
+  return `${address.province}${address.city}${address.district}${address.detail}`
 }
 
 // 从最新购物车里按 id 取商品；已下架、库存不足或已被移除的条目不参与结算。
@@ -78,6 +90,14 @@ async function prepare(): Promise<void> {
       loadError.value = cart.error
       return
     }
+    try {
+      addresses.value = await addressApi.list()
+    } catch {
+      // 地址簿读取失败不阻塞结算：退回手动填写收货信息。
+      addresses.value = []
+    }
+    const preferred = addresses.value.find((item) => item.is_default) || addresses.value[0]
+    selectedAddressId.value = preferred ? preferred.id : 0
     const requested = parseItemIds(route.query.items)
     checkoutIds.value = requested.length > 0 ? requested : [...cart.selectedIds]
     refreshCheckoutItems()
@@ -130,15 +150,29 @@ async function submitOrder(): Promise<void> {
     submitError.value = '没有可结算的商品'
     return
   }
-  if (!validate()) return
-
-  const payload = {
-    cart_item_ids: items.value.map((item) => item.id),
-    receiver_name: receiver.receiver_name.trim(),
-    receiver_phone: receiver.receiver_phone.trim(),
-    receiver_address: receiver.receiver_address.trim(),
-    remark: remark.value.trim(),
+  const selectedAddress = chosenAddress.value
+  if (!selectedAddress && !validate()) return
+  if (remark.value.trim().length > 200) {
+    submitError.value = '备注不能超过 200 个字符'
+    return
   }
+
+  const payload = selectedAddress
+    ? {
+        cart_item_ids: items.value.map((item) => item.id),
+        address_id: selectedAddress.id,
+        receiver_name: selectedAddress.receiver_name,
+        receiver_phone: selectedAddress.receiver_phone,
+        receiver_address: fullAddress(selectedAddress),
+        remark: remark.value.trim(),
+      }
+    : {
+        cart_item_ids: items.value.map((item) => item.id),
+        receiver_name: receiver.receiver_name.trim(),
+        receiver_phone: receiver.receiver_phone.trim(),
+        receiver_address: receiver.receiver_address.trim(),
+        remark: remark.value.trim(),
+      }
 
   saveCheckoutDraft(payload)
   submitting.value = true
@@ -216,9 +250,32 @@ onMounted(() => {
               <span class="checkout-section__note">仅用于本次订单</span>
             </div>
 
+            <!-- 地址簿：有地址时优先选择；选「手动填写」再展开下面的收货表单 -->
+            <div v-if="addresses.length > 0" class="address-picker">
+              <div class="field">
+                <label class="field__label" for="checkout-address">选择收货地址</label>
+                <select id="checkout-address" v-model.number="selectedAddressId" class="input">
+                  <option v-for="address in addresses" :key="address.id" :value="address.id">
+                    {{ address.receiver_name }} · {{ address.receiver_phone }} · {{ fullAddress(address) }}{{ address.is_default ? '（默认）' : '' }}
+                  </option>
+                  <option :value="0">手动填写其他地址</option>
+                </select>
+              </div>
+              <div v-if="chosenAddress" class="address-picker__preview">
+                <strong>{{ chosenAddress.receiver_name }} · {{ chosenAddress.receiver_phone }}</strong>
+                <span>{{ fullAddress(chosenAddress) }}</span>
+              </div>
+              <RouterLink :to="{ name: 'addresses' }" class="address-picker__manage">管理收货地址</RouterLink>
+            </div>
+            <div v-else class="address-picker address-picker--empty">
+              <span>还没有保存的地址，可以手动填写，或</span>
+              <RouterLink :to="{ name: 'addresses' }" class="btn btn--text btn--sm">去添加地址</RouterLink>
+            </div>
+
             <!-- 隐藏的 submit 让输入框按 Enter 也能提交；校验逻辑在 validate() 中统一处理 -->
             <form class="checkout-form" novalidate @submit.prevent="submitOrder">
-              <div class="form-row">
+              <template v-if="!chosenAddress">
+                <div class="form-row">
                 <div class="field">
                   <label class="field__label" for="receiver-name">收货人</label>
                   <input
@@ -273,6 +330,7 @@ onMounted(() => {
                   {{ fieldErrors.receiver_address }}
                 </span>
               </div>
+              </template>
 
               <div class="field">
                 <label class="field__label" for="receiver-remark">订单备注</label>
@@ -421,6 +479,44 @@ onMounted(() => {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 1rem;
+}
+
+.address-picker {
+  display: grid;
+  gap: 0.7rem;
+  margin-bottom: 1rem;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgba(255, 253, 248, 0.55);
+}
+
+.address-picker--empty {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  color: var(--ink-3);
+  font-size: 0.76rem;
+}
+
+.address-picker__preview {
+  display: grid;
+  gap: 0.2rem;
+  color: var(--ink-2);
+  font-size: 0.78rem;
+  line-height: 1.6;
+}
+
+.address-picker__preview strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.address-picker__manage {
+  justify-self: start;
+  color: var(--accent);
+  font-size: 0.72rem;
 }
 
 .checkout-items {

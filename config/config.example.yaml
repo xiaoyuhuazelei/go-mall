@@ -22,6 +22,11 @@ ratelimit:
   order_rate: 20 # 下单：每秒补充 20 个令牌（按用户）
   order_burst: 50 # 允许瞬时 50 次，20 并发的压测不会被误杀
 
+payment:
+  enabled: true
+  callback_secret: mall-dev-pay-secret # 模拟网关签名密钥，生产必须换成网关分配的值
+  max_skew: 5m # 回调时间戳最大偏差，超出按重放拒绝
+
 log:
   level: debug # debug / info / warn / error
   filename: logs/app.log

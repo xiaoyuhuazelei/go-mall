@@ -3,7 +3,7 @@
  *
  * - 所有响应都包在 ApiEnvelope 中，request() 负责解包 data 并统一抛错；
  * - 金额统一使用「元」字符串，前端展示前通过 formatPrice 格式化、参与计算前统一解析；
- * - 状态枚举与后端 model 保持一致：商品 0 下架 / 1 上架，订单 0 待支付 / 1 已支付 / 2 已取消。
+ * - 状态枚举与后端 model 保持一致：商品 0 下架 / 1 上架，订单 0 待支付 / 1 已支付 / 2 已取消 / 3 已发货 / 4 已完成。
  */
 export interface ApiEnvelope<T> {
   code: number
@@ -20,7 +20,7 @@ export interface PageResult<T> {
 }
 
 export type ProductStatus = 0 | 1
-export type OrderStatus = 0 | 1 | 2
+export type OrderStatus = 0 | 1 | 2 | 3 | 4
 
 export interface User {
   id: number
@@ -131,8 +131,35 @@ export interface OrderQuery {
 
 export interface CreateOrderPayload {
   cart_item_ids: number[]
+  /** 传地址簿 ID 时由后端生成收货快照；receiver_* 仍会携带（后端会忽略）。 */
+  address_id?: number
   receiver_name: string
   receiver_phone: string
   receiver_address: string
   remark: string
+}
+
+/** 收货地址。 */
+export interface Address {
+  id: number
+  receiver_name: string
+  receiver_phone: string
+  province: string
+  city: string
+  district: string
+  detail: string
+  is_default: boolean
+  created_at: string
+  updated_at: string
+}
+
+/** 新增/编辑地址请求体。is_default 表示「设为默认」的意图。 */
+export interface AddressPayload {
+  receiver_name: string
+  receiver_phone: string
+  province: string
+  city: string
+  district: string
+  detail: string
+  is_default: boolean
 }

@@ -4,9 +4,11 @@ import "time"
 
 // 订单状态。
 const (
-	OrderStatusPending  int8 = 0 // 待支付
-	OrderStatusPaid     int8 = 1 // 已支付
-	OrderStatusCanceled int8 = 2 // 已取消
+	OrderStatusPending   int8 = 0 // 待支付
+	OrderStatusPaid      int8 = 1 // 已支付（待发货）
+	OrderStatusCanceled  int8 = 2 // 已取消
+	OrderStatusShipped   int8 = 3 // 已发货
+	OrderStatusCompleted int8 = 4 // 已完成（已收货）
 )
 
 // OrderStatusText 返回状态文案。
@@ -18,9 +20,19 @@ func OrderStatusText(status int8) string {
 		return "已支付"
 	case OrderStatusCanceled:
 		return "已取消"
+	case OrderStatusShipped:
+		return "已发货"
+	case OrderStatusCompleted:
+		return "已完成"
 	default:
 		return "未知状态"
 	}
+}
+
+// IsPaidStatus 判断订单是否已支付（含已发货/已完成）。
+// 支付回调幂等用：这些状态都代表钱已收到，延迟回调不能再报状态错误。
+func IsPaidStatus(status int8) bool {
+	return status == OrderStatusPaid || status == OrderStatusShipped || status == OrderStatusCompleted
 }
 
 // Order 订单主表。

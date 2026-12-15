@@ -44,6 +44,12 @@ const (
 	CodeCartEmpty           Code = 40007
 	// CodeRequestInFlight 幂等键仍是「处理中」：同一请求还没跑完，客户端应稍后重试
 	CodeRequestInFlight Code = 40008
+	// CodeAddressNotFound 收货地址不存在或不属于当前用户（不暴露地址是否存在）
+	CodeAddressNotFound Code = 40009
+
+	// 5xxxx 支付回调
+	CodePaySignInvalid    Code = 50001
+	CodePayAmountMismatch Code = 50002
 )
 
 var defaultMessages = map[Code]string{
@@ -67,6 +73,8 @@ var defaultMessages = map[Code]string{
 	CodePriceInvalid:          "价格格式不正确",
 	CodeStockInvalid:          "库存数量不合法",
 	CodeCategoryDepthExceeded: "分类层级不能超过 3 级",
+	CodePaySignInvalid:        "支付回调验签失败",
+	CodePayAmountMismatch:     "支付金额与订单不一致",
 	CodeCartItemNotFound:      "购物车项不存在",
 	CodeCartQuantityInvalid:   "购物车数量必须在 1~99 之间",
 	CodeOrderNotFound:         "订单不存在",
@@ -75,6 +83,7 @@ var defaultMessages = map[Code]string{
 	CodeOrderStatusInvalid:    "订单状态不允许该操作",
 	CodeCartEmpty:             "购物车为空",
 	CodeRequestInFlight:       "请求处理中，请稍后重试",
+	CodeAddressNotFound:       "收货地址不存在",
 }
 
 // DefaultMessage 返回错误码的默认文案。
@@ -149,12 +158,16 @@ func HTTPStatus(code Code) int {
 		return http.StatusConflict
 	case CodeCategoryHasChildren, CodeCategoryHasProducts, CodePriceInvalid, CodeStockInvalid, CodeCategoryDepthExceeded:
 		return http.StatusBadRequest
-	case CodeCartItemNotFound, CodeOrderNotFound:
+	case CodeCartItemNotFound, CodeOrderNotFound, CodeAddressNotFound:
 		return http.StatusNotFound
 	case CodeStockNotEnough, CodeProductOffShelf, CodeCartQuantityInvalid, CodeCartEmpty:
 		return http.StatusBadRequest
 	case CodeOrderStatusInvalid, CodeRequestInFlight:
 		return http.StatusConflict
+	case CodePaySignInvalid:
+		return http.StatusUnauthorized
+	case CodePayAmountMismatch:
+		return http.StatusBadRequest
 	case CodeTooManyRequests:
 		return http.StatusTooManyRequests
 	default:

@@ -14,6 +14,7 @@ type Config struct {
 	Server    ServerConfig    `mapstructure:"server"`
 	Metrics   MetricsConfig   `mapstructure:"metrics"`
 	RateLimit RateLimitConfig `mapstructure:"ratelimit"`
+	Payment   PaymentConfig   `mapstructure:"payment"`
 	Log       LogConfig       `mapstructure:"log"`
 	MySQL     MySQLConfig     `mapstructure:"mysql"`
 	Redis     RedisConfig     `mapstructure:"redis"`
@@ -35,6 +36,15 @@ type RateLimitConfig struct {
 	// OrderRate / OrderBurst 下单接口令牌桶
 	OrderRate  float64 `mapstructure:"order_rate"`
 	OrderBurst int     `mapstructure:"order_burst"`
+}
+
+// PaymentConfig 支付网关回调（模拟网关）。
+type PaymentConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// CallbackSecret 校验回调签名用的密钥，生产环境必须覆盖为网关分配的值
+	CallbackSecret string `mapstructure:"callback_secret"`
+	// MaxSkew 回调时间戳与服务器时间的最大允许偏差，防重放
+	MaxSkew time.Duration `mapstructure:"max_skew"`
 }
 
 type AppConfig struct {
@@ -213,6 +223,9 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("ratelimit.register_burst", 20)
 	v.SetDefault("ratelimit.order_rate", 20)
 	v.SetDefault("ratelimit.order_burst", 50)
+	v.SetDefault("payment.enabled", true)
+	v.SetDefault("payment.callback_secret", "mall-dev-pay-secret")
+	v.SetDefault("payment.max_skew", "5m")
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.max_size", 100)
 	v.SetDefault("log.max_age", 7)
@@ -283,6 +296,10 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: ratelimit 启用时 register_rate/register_burst 必须大于 0")
 	case c.RateLimit.Enabled && (c.RateLimit.OrderRate <= 0 || c.RateLimit.OrderBurst <= 0):
 		return fmt.Errorf("config: ratelimit 启用时 order_rate/order_burst 必须大于 0")
+	case c.Payment.Enabled && strings.TrimSpace(c.Payment.CallbackSecret) == "":
+		return fmt.Errorf("config: payment 启用时 callback_secret 不能为空")
+	case c.Payment.Enabled && c.Payment.MaxSkew <= 0:
+		return fmt.Errorf("config: payment 启用时 max_skew 必须大于 0")
 	case c.MySQL.Host == "" || c.MySQL.User == "" || c.MySQL.Database == "":
 		return fmt.Errorf("config: mysql.host/user/database 不能为空")
 	case c.MySQL.Port <= 0:

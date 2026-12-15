@@ -8,26 +8,37 @@ import (
 )
 
 // CreateOrderReq 从购物车下单。
+// 传 address_id 时用地址簿快照填充收货信息并忽略 receiver_*；不传时沿用原来的三个收货字段。
 type CreateOrderReq struct {
 	CartItemIDs     []uint64 `json:"cart_item_ids" binding:"required,min=1,max=50"`
-	ReceiverName    string   `json:"receiver_name" binding:"required,max=32"`
-	ReceiverPhone   string   `json:"receiver_phone" binding:"required,len=11,numeric"`
-	ReceiverAddress string   `json:"receiver_address" binding:"required,max=200"`
+	AddressID       *uint64  `json:"address_id"`
+	ReceiverName    string   `json:"receiver_name" binding:"omitempty,max=32"`
+	ReceiverPhone   string   `json:"receiver_phone" binding:"omitempty,len=11,numeric"`
+	ReceiverAddress string   `json:"receiver_address" binding:"omitempty,max=200"`
 	Remark          string   `json:"remark" binding:"max=200"`
+}
+
+// PaymentCallbackReq 支付网关回调报文（模拟网关）。
+// amount 是「元」字符串，服务端按分与订单金额严格比对。
+type PaymentCallbackReq struct {
+	OrderNo string `json:"order_no" binding:"required,max=32"`
+	TradeNo string `json:"trade_no" binding:"max=64"`
+	Amount  string `json:"amount" binding:"required"`
+	Status  string `json:"status" binding:"required,oneof=SUCCESS FAILED"`
 }
 
 // OrderListReq 订单列表查询。
 type OrderListReq struct {
 	Page   int   `form:"page"`
 	Size   int   `form:"size"`
-	Status *int8 `form:"status" binding:"omitempty,oneof=0 1 2"`
+	Status *int8 `form:"status" binding:"omitempty,oneof=0 1 2 3 4"`
 }
 
 // AdminOrderListReq 管理端订单列表查询。
 type AdminOrderListReq struct {
 	Page    int     `form:"page"`
 	Size    int     `form:"size"`
-	Status  *int8   `form:"status" binding:"omitempty,oneof=0 1 2"`
+	Status  *int8   `form:"status" binding:"omitempty,oneof=0 1 2 3 4"`
 	Keyword string  `form:"keyword" binding:"max=32"` // 订单号 / 收货人 / 手机号
 	UserID  *uint64 `form:"user_id"`
 }

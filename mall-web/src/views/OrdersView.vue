@@ -30,6 +30,7 @@ const status = ref<OrderStatus | null>(null)
 const page = ref(1)
 const payingId = ref<number | null>(null)
 const cancelingId = ref<number | null>(null)
+const confirmingId = ref<number | null>(null)
 // 切 tab / 翻页可能连续发请求，用序号保证只接收最后一次响应。
 let requestSequence = 0
 
@@ -37,6 +38,8 @@ const tabs: { label: string; value: OrderStatus | null }[] = [
   { label: '全部订单', value: null },
   { label: '待支付', value: 0 },
   { label: '已支付', value: 1 },
+  { label: '已发货', value: 3 },
+  { label: '已完成', value: 4 },
   { label: '已取消', value: 2 },
 ]
 
@@ -47,10 +50,10 @@ function queryString(value: unknown): string {
 }
 
 function parseStatus(): OrderStatus | null {
-  const value = queryString(route.query.status)
-  if (value === '0') return 0
-  if (value === '1') return 1
-  if (value === '2') return 2
+  const value = Number(queryString(route.query.status))
+  if (Number.isInteger(value) && value >= 0 && value <= 4) {
+    return value as OrderStatus
+  }
   return null
 }
 
@@ -130,6 +133,20 @@ async function cancelOrder(order: Order): Promise<void> {
     toast.error(getErrorMessage(err))
   } finally {
     cancelingId.value = null
+  }
+}
+
+async function confirmReceipt(order: Order): Promise<void> {
+  if (!window.confirm('确认已经收到商品了吗？确认后订单将完成。')) return
+  confirmingId.value = order.id
+  try {
+    await orderApi.confirm(order.id)
+    toast.success('已确认收货，订单完成')
+    await loadOrders()
+  } catch (err) {
+    toast.error(getErrorMessage(err))
+  } finally {
+    confirmingId.value = null
   }
 }
 
@@ -246,6 +263,15 @@ watch(
                   {{ payingId === order.id ? '支付中…' : '立即支付' }}
                 </button>
               </template>
+              <button
+                v-if="order.status === 3"
+                type="button"
+                class="btn btn--primary btn--sm"
+                :disabled="confirmingId === order.id"
+                @click="confirmReceipt(order)"
+              >
+                {{ confirmingId === order.id ? '处理中…' : '确认收货' }}
+              </button>
             </footer>
           </article>
         </div>

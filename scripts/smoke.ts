@@ -551,6 +551,33 @@ async function main(): Promise<void> {
   const payAgain = await api("POST", `/api/v1/orders/${payOrderId}/pay`, { token });
   checkCode(payAgain, 409, 40006, "重复支付被拒绝（状态 CAS）");
 
+  // ------------------------------------------------------------ 9.6 发货与确认收货
+  step("9.6 发货与确认收货");
+
+  const ship = await api("POST", `/api/v1/admin/orders/${payOrderId}/ship`, { token });
+  checkCode(ship, 200, 0, "管理员发货");
+
+  const shippedOrder = await api("GET", `/api/v1/orders/${payOrderId}`, { token });
+  check(Boolean(dataOf(shippedOrder)) && dataOf(shippedOrder).status === 3, "订单状态变为已发货");
+
+  const shipAgain = await api("POST", `/api/v1/admin/orders/${payOrderId}/ship`, { token });
+  checkCode(shipAgain, 409, 40006, "重复发货被拒绝（状态 CAS）");
+
+  const normalShip = await api("POST", `/api/v1/admin/orders/${payOrderId}/ship`, { token: normalToken });
+  checkCode(normalShip, 403, 10004, "普通用户不能发货（管理员接口）");
+
+  const normalConfirm = await api("POST", `/api/v1/orders/${payOrderId}/confirm`, { token: normalToken });
+  checkCode(normalConfirm, 404, 40003, "不能确认别人的订单（归属校验）");
+
+  const confirm = await api("POST", `/api/v1/orders/${payOrderId}/confirm`, { token });
+  checkCode(confirm, 200, 0, "用户确认收货");
+
+  const completedOrder = await api("GET", `/api/v1/orders/${payOrderId}`, { token });
+  check(Boolean(dataOf(completedOrder)) && dataOf(completedOrder).status === 4, "订单状态变为已完成");
+
+  const confirmAgain = await api("POST", `/api/v1/orders/${payOrderId}/confirm`, { token });
+  checkCode(confirmAgain, 409, 40006, "重复确认收货被拒绝（状态 CAS）");
+
   // ------------------------------------------------------------ 10. 删除守卫
   step("10. 删除守卫");
   const deleteCategory = await api("DELETE", `/api/v1/categories/${categoryId}`, { token });

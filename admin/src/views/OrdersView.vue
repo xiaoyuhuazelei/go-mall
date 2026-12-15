@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Search, Tickets, View } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
-import { fetchOrder, fetchOrders } from '@/api/orders'
+import { fetchOrder, fetchOrders, shipOrder } from '@/api/orders'
 import type { Order, OrderQuery, OrderStatus, PageResult } from '@/types/api'
 import { ORDER_STATUS_META } from '@/utils/dict'
 import { errorMessage, formatDateTime, formatNumber, formatPrice } from '@/utils/format'
@@ -17,6 +17,7 @@ const total = ref(0)
 const drawerVisible = ref(false)
 const detailLoading = ref(false)
 const detail = ref<Order | null>(null)
+const shippingId = ref<number | null>(null)
 
 const query = reactive({
   page: 1,
@@ -37,7 +38,7 @@ function buildParams(): OrderQuery {
   const params: OrderQuery = { page: query.page, size: query.size }
   const keyword = query.keyword.trim()
   if (keyword) params.keyword = keyword
-  if (query.status === 0 || query.status === 1 || query.status === 2) {
+  if (query.status >= 0 && query.status <= 4) {
     params.status = query.status as OrderStatus
   }
   return params
@@ -92,6 +93,32 @@ async function openDetail(order: Order) {
   }
 }
 
+// 发货：只有已支付订单可操作；确认后刷新列表与已打开的详情抽屉。
+async function handleShip(order: Order) {
+  try {
+    await ElMessageBox.confirm(`确认把订单 ${order.order_no} 标记为已发货吗？`, '发货确认', {
+      type: 'warning',
+      confirmButtonText: '确认发货',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  shippingId.value = order.id
+  try {
+    await shipOrder(order.id)
+    ElMessage.success('订单已发货')
+    await loadOrders()
+    if (drawerVisible.value && detail.value && detail.value.id === order.id) {
+      detail.value = await fetchOrder(order.id)
+    }
+  } catch (error) {
+    ElMessage.error(errorMessage(error, '发货失败'))
+  } finally {
+    shippingId.value = null
+  }
+}
+
 watch(
   () => route.query.keyword,
   (value) => {
@@ -140,6 +167,8 @@ onMounted(() => {
             <el-option label="全部状态" :value="-1" />
             <el-option label="待支付" :value="0" />
             <el-option label="已支付" :value="1" />
+            <el-option label="已发货" :value="3" />
+            <el-option label="已完成" :value="4" />
             <el-option label="已取消" :value="2" />
           </el-select>
         </el-form-item>
@@ -193,8 +222,17 @@ onMounted(() => {
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="95" fixed="right">
+        <el-table-column label="操作" width="150" fixed="right">
           <template #default="{ row }">
+            <el-button
+              v-if="row.status === 1"
+              link
+              type="primary"
+              :loading="shippingId === row.id"
+              @click="handleShip(row)"
+            >
+              发货
+            </el-button>
             <el-button link type="primary" :icon="View" @click="openDetail(row)">详情</el-button>
           </template>
         </el-table-column>
@@ -276,6 +314,12 @@ onMounted(() => {
           <div class="detail-total">
             <span>订单合计</span>
             <strong>{{ formatPrice(detail.total_amount) }}</strong>
+          </div>
+
+          <div v-if="detail.status === 1" class="detail-actions">
+            <el-button type="primary" :loading="shippingId === detail.id" @click="handleShip(detail)">
+              标记发货
+            </el-button>
           </div>
         </template>
 
@@ -537,6 +581,12 @@ onMounted(() => {
 .empty-icon {
   color: #c3cfde;
   font-size: 54px;
+}
+
+.detail-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
 }
 
 @media (max-width: 900px) {

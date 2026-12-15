@@ -10,7 +10,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Only this process uses Node 22.10.0. The global nvm-windows selection is untouched.
+# 本地管理后台包装器：只在当前 PowerShell 进程把 nvm 中的 Node 22.10.0 放到 PATH 前面。
+# 内部固定调用 npm.cmd，避免 npm.ps1 被执行策略拦截；不改 nvm 全局版本。
 $nodeVersion = if ($env:MALL_ADMIN_NODE_VERSION) { $env:MALL_ADMIN_NODE_VERSION } else { '22.10.0' }
 $nvmRoot = if ($env:NVM_HOME) { $env:NVM_HOME } else { Join-Path $env:APPDATA 'nvm' }
 $nodeDir = Join-Path $nvmRoot "v$nodeVersion"

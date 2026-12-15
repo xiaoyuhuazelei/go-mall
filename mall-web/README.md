@@ -2,7 +2,7 @@
 
 `go-mall` 的用户商城前端：Vue 3 + TypeScript + Vite + Pinia + Vue Router + Axios。
 
-它复用后端已有的公开、登录与订单接口，不新增收藏、地址簿、修改个人资料等后端能力。视觉上使用独立的商城风格：奶油底色、朱红与琥珀点缀、衬线标题、自绘商品封面占位图和移动优先的底部导航，不套用管理后台的 Element Plus 外观。
+它复用后端既有接口（含 C1 补齐的收货地址簿），不新增收藏、修改个人资料等能力。视觉上使用独立的商城风格：奶油底色、朱红与琥珀点缀、衬线标题、自绘商品封面占位图和移动优先的底部导航，不套用管理后台的 Element Plus 外观。
 
 ## 功能
 
@@ -10,8 +10,9 @@
 - 分类与搜索：按分类树筛选、关键词搜索、价格区间、排序、分页
 - 商品详情：价格、库存、销量、数量选择、加入购物车、立即购买、同分类推荐
 - 购物车：选择商品、全选、修改数量、删除、清空、结算清单
-- 结算下单：填写收货人/手机号/地址/备注，带 `Idempotency-Key` 提交订单
-- 订单：订单列表、状态筛选、订单详情、模拟支付、取消
+- 结算下单：优先选择地址簿（默认预选，可切换手动填写），填写收货人/手机号/地址/备注，带 `Idempotency-Key` 提交订单
+- 收货地址：地址列表、新增、编辑、删除、设为默认（默认地址在前）
+- 订单：订单列表、状态筛选、订单详情、模拟支付、取消、确认收货
 - 账号：注册、登录、个人中心、订单概览、退出登录
 - 登录态：JWT 存 `localStorage`；401 自动清理并带着当前地址回到登录页
 - 响应式：桌面端完整导航，移动端底部 Tab Bar 与移动搜索
@@ -30,11 +31,13 @@
 
 ```powershell
 cd E:\wxworkspace\mall\mall-web
-npm install
-npm run dev
+npm.cmd install
+npm.cmd run dev
 ```
 
 打开 <http://localhost:5174/>。开发服务器使用根路径 `/`，Vite 会把 `/api` 代理到 `http://127.0.0.1:8080`。
+
+> Windows PowerShell 直接运行 `npm` 可能命中 `npm.ps1`，被执行策略拦截。无需为此修改执行策略：改用 `npm.cmd`，或直接使用下文提供的 `.\start-dev.cmd`（脚本内部固定调用 nvm 目录下的 `npm.cmd`）。
 
 商城没有演示买家账号，可以直接在注册页创建；注册成功后会使用刚创建的账号自动登录。
 
@@ -54,7 +57,7 @@ $env:MALL_WEB_NODE_VERSION = '20.19.5'
 .\start-dev.cmd
 ```
 
-脚本只调整当前 PowerShell 进程的 `PATH`，不改 `nvm` 全局选中的版本；首次运行且没有 `node_modules` 时会自动安装依赖。也可以直接运行脚本：
+脚本只调整当前 PowerShell 进程的 `PATH`，不改 `nvm` 全局选中的版本；首次运行且没有 `node_modules` 时会自动安装依赖。脚本调用的是 Node 目录下的 `npm.cmd`，不会触发 `npm.ps1` 的执行策略检查。也可以直接运行脚本：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\start-dev.ps1 dev
@@ -78,11 +81,11 @@ VITE_API_PROXY_TARGET=http://127.0.0.1:8080
 
 ## 常用脚本
 
-```bash
-npm run dev        # 开发服务器，默认 5174
-npm run typecheck  # vue-tsc 类型检查
-npm run build      # vue-tsc + vite build，产物在 dist/（base /mall/）
-npm run preview    # 预览 dist/，默认 4174，路径 /mall/
+```powershell
+npm.cmd run dev        # 开发服务器，默认 5174
+npm.cmd run typecheck  # vue-tsc 类型检查
+npm.cmd run build      # vue-tsc + vite build，产物在 dist/（base /mall/）
+npm.cmd run preview    # 预览 dist/，默认 4174，路径 /mall/
 ```
 
 首轮安装后建议把 `package-lock.json` 一起提交，Docker 构建会自动优先执行 `npm ci`。
@@ -95,18 +98,19 @@ npm run preview    # 预览 dist/，默认 4174，路径 /mall/
 | 全部商品 | `/products` | `GET /api/v1/products`、`GET /api/v1/categories/tree` |
 | 商品详情 | `/products/:id` | `GET /api/v1/products/:id`、`GET /api/v1/products`（推荐） |
 | 购物车 | `/cart` | `GET/POST/PUT/DELETE /api/v1/cart*` |
-| 确认订单 | `/checkout` | `GET /api/v1/cart`、`POST /api/v1/orders` |
-| 我的订单 | `/orders` | `GET /api/v1/orders`、`POST /api/v1/orders/:id/pay`、`POST /api/v1/orders/:id/cancel` |
-| 订单详情 | `/orders/:id` | `GET /api/v1/orders/:id`、支付、取消 |
+| 确认订单 | `/checkout` | `GET /api/v1/cart`、`GET /api/v1/addresses`、`POST /api/v1/orders` |
+| 我的订单 | `/orders` | `GET /api/v1/orders`、`POST /api/v1/orders/:id/pay`、`POST /api/v1/orders/:id/cancel`、`POST /api/v1/orders/:id/confirm` |
+| 订单详情 | `/orders/:id` | `GET /api/v1/orders/:id`、支付、取消、确认收货 |
+| 收货地址 | `/account/addresses` | `GET/POST /api/v1/addresses`、`PUT/DELETE /api/v1/addresses/:id`、`PATCH /api/v1/addresses/:id/default` |
 | 登录/注册 | `/login`、`/register` | `POST /api/v1/auth/login`、`POST /api/v1/users` |
 | 个人中心 | `/account` | `GET /api/v1/profile`、`GET /api/v1/orders`（聚合订单数） |
 
 说明：
 
-- 只使用后端既有接口，没有新增或修改后端 API；
+- 前端只调用后端接口，不直接访问数据库/缓存；地址簿接口随 C1 在后端补齐；
 - 订单列表接口目前不返回商品明细，列表页展示订单号、状态、金额和收货信息，商品明细在订单详情页查看；
 - 下单时前端生成 `Idempotency-Key` 并暂存在 `sessionStorage`，同一标签页刷新后仍会复用；下单成功后清除，重复请求由后端返回同一订单；
-- 收货信息保存在 `sessionStorage` 仅用于本次结算回填，不写入本地用户配置；
+- 选中地址簿地址时只提交 `address_id`（同时附带快照字段，后端以地址为准）；手动填写时才使用 `sessionStorage` 结算草稿回填；
 - 商品 `cover_url` 为空时使用自绘封面占位图；购物车、订单明细缺少分类/封面字段时同样使用占位图。
 
 ## 生产构建与部署

@@ -176,6 +176,7 @@ func run() error {
 
 	cartRepo := repository.NewCartRepository(db)
 	orderRepo := repository.NewOrderRepository(db)
+	addressRepo := repository.NewAddressRepository(db)
 
 	// RocketMQ 生产者：只做加速，启动失败不阻塞，订单超时自动降级为扫表
 	// 先把 SDK 自身日志调到 warn，否则会持续刷 "update offset to broker success"
@@ -207,7 +208,7 @@ func run() error {
 			zap.Duration("lock_ttl", cfg.Order.IdempotencyLockTTL),
 		)
 	}
-	orderSvc := service.NewOrderService(db, orderRepo, cartRepo, productRepo, service.OrderServiceConfig{
+	orderSvc := service.NewOrderService(db, orderRepo, cartRepo, productRepo, addressRepo, service.OrderServiceConfig{
 		Cache:   cacheClient,
 		MQ:      orderProducer,
 		Gate:    gate,
@@ -215,6 +216,9 @@ func run() error {
 		Timeout: cfg.Order.Timeout,
 		Metrics: metricsReg,
 	})
+
+	addressSvc := service.NewAddressService(db, addressRepo)
+	addressCtl := controller.NewAddressController(addressSvc)
 
 	cartCtl := controller.NewCartController(cartSvc)
 	orderCtl := controller.NewOrderController(orderSvc)
@@ -283,6 +287,12 @@ func run() error {
 		limiter = ratelimit.New(cacheClient, cfg.Redis.KeyPrefix)
 	}
 
+	// 支付回调：启用时才注册路由；密钥为空代表关闭
+	paymentSecret := ""
+	if cfg.Payment.Enabled {
+		paymentSecret = cfg.Payment.CallbackSecret
+	}
+
 	router.New(engine, &router.Handlers{
 		Auth:       authCtl,
 		Users:      userCtl,
@@ -290,15 +300,18 @@ func run() error {
 		Products:   productCtl,
 		Cart:       cartCtl,
 		Orders:     orderCtl,
+		Addresses:  addressCtl,
 		Dashboard:  dashboardCtl,
 	}, tokenManager, router.Options{
-		Metrics:       metricsReg,
-		MetricsPath:   cfg.Metrics.Path,
-		Users:         userRepo,
-		Limiter:       limiter,
-		LoginLimit:    ratelimit.Rule{Rate: cfg.RateLimit.LoginRate, Burst: cfg.RateLimit.LoginBurst},
-		RegisterLimit: ratelimit.Rule{Rate: cfg.RateLimit.RegisterRate, Burst: cfg.RateLimit.RegisterBurst},
-		OrderLimit:    ratelimit.Rule{Rate: cfg.RateLimit.OrderRate, Burst: cfg.RateLimit.OrderBurst},
+		Metrics:        metricsReg,
+		MetricsPath:    cfg.Metrics.Path,
+		Users:          userRepo,
+		Limiter:        limiter,
+		LoginLimit:     ratelimit.Rule{Rate: cfg.RateLimit.LoginRate, Burst: cfg.RateLimit.LoginBurst},
+		RegisterLimit:  ratelimit.Rule{Rate: cfg.RateLimit.RegisterRate, Burst: cfg.RateLimit.RegisterBurst},
+		OrderLimit:     ratelimit.Rule{Rate: cfg.RateLimit.OrderRate, Burst: cfg.RateLimit.OrderBurst},
+		PaymentSecret:  paymentSecret,
+		PaymentMaxSkew: cfg.Payment.MaxSkew,
 	})
 
 	srv := &http.Server{

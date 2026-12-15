@@ -9,6 +9,8 @@
     "mq-test": "ts-node --transpile-only mq-test.ts",
     "idem-test": "ts-node --transpile-only idem-test.ts",
     "ratelimit-test": "ts-node --transpile-only ratelimit-test.ts",
+    "pay-test": "ts-node --transpile-only pay-test.ts",
+    "address-test": "ts-node --transpile-only address-test.ts",
     "reset": "ts-node --transpile-only reset.ts",
     "typecheck": "tsc --noEmit"
   },

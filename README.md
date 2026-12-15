@@ -6,7 +6,7 @@
 Go 1.26 + Gin + GORM 商城后端：缓存击穿保护、库存防超卖、RocketMQ 超时取消、Prometheus 指标。
 
 > 用于面试展示的完整后端项目：分层清晰、边界明确、关键路径可验证。
-> 73 项端到端断言 + 并发压测 + 超时链路自动化测试。
+> 81 项端到端断言 + 并发压测 + 超时链路自动化测试。
 >
 > 配套管理后台：`admin/`（Vue 3 + TypeScript + Element Plus），覆盖登录、数据概览、商品、分类、订单与用户管理。
 >
@@ -18,12 +18,14 @@ Go 1.26 + Gin + GORM 商城后端：缓存击穿保护、库存防超卖、Rocke
 - **缓存**：商品详情 cache-aside，singleflight 合并回源 + 分布式锁 + 逻辑过期后台刷新 + 列表版本号
 - **库存**：`stock / locked_stock / sales` 三态 + 条件 UPDATE，Redis 准入闸门（fail-open）与对账收敛
 - **商品**：分类树（最多 3 级、移动防环），按父分类筛选自动包含子分类
-- **订单**：状态机 CAS，RocketMQ 延迟消息取消 + 扫表兜底，MQ 不可用自动降频
+- **订单**：状态机 CAS（待支付→已支付→已发货→已完成 / 已取消），RocketMQ 延迟消息取消 + 扫表兜底，MQ 不可用自动降频
+- **地址簿**：收货地址增删改查 + 默认地址事务切换，下单传 `address_id` 生成收货快照，删除地址不影响历史订单
+- **支付回调**：模拟网关回调，HMAC-SHA256 验签 + 时间戳防重放 + 金额核对，重复回调幂等
 - **可观测**：zap 结构化日志 + `request_id`，Prometheus 12 类指标
 - **防护**：登录按 IP、下单按用户的 Redis 令牌桶限流，Redis 不可用自动 fail-open
-- **测试**：smoke 73 项、并发防超卖压测、超时链路脚本，以及一键清库脚本
+- **测试**：smoke 81 项、支付回调 17 项、收货地址 24 项、并发防超卖压测、超时链路脚本，以及一键清库脚本
 - **管理后台**：Vue 3 + TypeScript + Element Plus，管理员专用接口、角色即时生效、订单/分类/用户管理与数据概览
-- **用户商城**：Vue 3 + TypeScript + Vite + Pinia，自定义奶油/朱红商城视觉；覆盖浏览、搜索、购物车、结算、订单与账号的完整购物链路
+- **用户商城**：Vue 3 + TypeScript + Vite + Pinia，自定义奶油/朱红商城视觉；覆盖浏览、搜索、购物车、结算、订单、收货地址与账号的完整购物链路
 - **部署**：独立 `nginx` 网关容器，统一提供 `/admin/`（管理后台）、`/mall/`（用户商城前端）和 `/api/`（后端）三个路径
 
 ## 技术栈
@@ -51,9 +53,9 @@ internal/dto        请求/响应结构体与校验
 internal/repository 数据访问（接口 + GORM 实现）
 internal/service    业务逻辑、事务、领域错误
 internal/controller HTTP 参数绑定与响应封装
-internal/middleware 中间件（request_id / 访问日志 / 恢复 / CORS / JWT）
+internal/middleware 中间件（request_id / 访问日志 / 恢复 / CORS / JWT / 限流 / 管理员校验 / 回调验签）
 internal/router     路由注册与 controller 注入
-pkg                 logger / errs / response / database / cache / mq / stock / ctxdata / utils
+pkg                 logger / errs / response / database / cache / mq / stock / idem / ratelimit / pay / metrics / ctxdata / utils
 deploy              docker-compose、初始化 SQL、RocketMQ 配置与 Nginx 网关配置
 scripts             接口冒烟测试（TypeScript + ts-node）
 admin               Vue 3 管理后台（独立 npm 工程；Docker 构建产物由 Nginx 网关托管）
@@ -81,6 +83,8 @@ router → controller → service → repository → model
 | RocketMQ | 4.9.7 | 订单超时延迟消息；连不上自动降级为扫表 |
 | Node | 14+ | 仅测试脚本需要，脚本兼容 Node 14 |
 | Node（管理后台/用户商城） | 18.18+ | 构建/开发 `admin/` 与 `mall-web/`，Docker 构建使用 Node 20 |
+
+> Windows PowerShell 直接运行 `npm` 可能命中 `npm.ps1`，被默认执行策略拦截。无需修改执行策略：改用 `npm.cmd`，或使用仓库自带的 `admin/start-dev.cmd`、`mall-web/start-dev.cmd`（内部固定调用 `npm.cmd`）。
 
 ## 快速开始
 
@@ -142,8 +146,8 @@ docker compose -f deploy/docker-compose.yml down -v   # 连数据一起删
 
 ```powershell
 cd E:\wxworkspace\mall\admin
-npm install
-npm run dev
+npm.cmd install
+npm.cmd run dev
 ```
 
 打开 <http://localhost:5173>。Vite 会把 `/api` 代理到 `http://127.0.0.1:8080`。本地开发服务器仍使用根路径；Docker 生产构建的部署路径是 `/admin/`。
@@ -172,11 +176,11 @@ Get-Content deploy/sql/008_admin_seed.sql -Raw |
 
 ```powershell
 cd E:\wxworkspace\mall\mall-web
-npm install
-npm run dev
+npm.cmd install
+npm.cmd run dev
 ```
 
-打开 <http://localhost:5174/>。Vite 会把 `/api` 代理到 `http://127.0.0.1:8080`。商城没有演示买家账号，可以直接在注册页创建一个；本地生产预览可用 `npm run preview`（<http://localhost:4174/mall/>）。
+打开 <http://localhost:5174/>。Vite 会把 `/api` 代理到 `http://127.0.0.1:8080`。商城没有演示买家账号，可以直接在注册页创建一个；本地生产预览可用 `npm.cmd run preview`（<http://localhost:4174/mall/>）。
 
 如果 Windows 使用 nvm 且默认仍是 Node 14，`mall-web` 同样提供只影响当前进程的 Node 22.10.0 脚本：
 
@@ -215,14 +219,14 @@ gofmt -l .
 
 ```powershell
 cd E:\wxworkspace\mall\admin
-npm install
-npm run typecheck
-npm run build
+npm.cmd install
+npm.cmd run typecheck
+npm.cmd run build
 
 cd E:\wxworkspace\mall\mall-web
-npm install
-npm run typecheck
-npm run build
+npm.cmd install
+npm.cmd run typecheck
+npm.cmd run build
 ```
 
 也可以使用只影响当前进程的 Node 22.10.0 脚本：`cd admin; .\start-dev.cmd build` / `cd mall-web; .\start-dev.cmd build`。
@@ -430,20 +434,28 @@ curl http://127.0.0.1:8080/metrics | Select-String "mall_"
 | PUT | /api/v1/cart/items/:id | ✅ | 修改数量（1~99） |
 | DELETE | /api/v1/cart/items/:id | ✅ | 删除购物车项 |
 | DELETE | /api/v1/cart | ✅ | 清空购物车 |
-| POST | /api/v1/orders | ✅ | 从购物车下单（事务内锁定库存），支持 `Idempotency-Key` 头去重 |
+| GET | /api/v1/addresses | ✅ | 收货地址列表（默认地址在前） |
+| POST | /api/v1/addresses | ✅ | 新增收货地址（第一条自动默认，上限 20 条） |
+| PUT | /api/v1/addresses/:id | ✅ | 编辑收货地址 |
+| DELETE | /api/v1/addresses/:id | ✅ | 删除收货地址（删默认地址时自动提升另一条） |
+| PATCH | /api/v1/addresses/:id/default | ✅ | 设为默认地址（事务内切换） |
+| POST | /api/v1/orders | ✅ | 从购物车下单（事务内锁定库存），支持 `address_id` 生成收货快照与 `Idempotency-Key` 去重 |
 | GET | /api/v1/orders | ✅ | 我的订单分页 |
 | GET | /api/v1/orders/:id | ✅ | 订单详情（含明细快照） |
 | POST | /api/v1/orders/:id/cancel | ✅ | 取消订单并释放锁定库存 |
+| POST | /api/v1/orders/:id/confirm | ✅ | 确认收货（已发货 → 已完成，只能确认自己的订单） |
 | POST | /api/v1/orders/:id/pay | ✅ | 模拟支付（待支付 → 已支付，锁定库存转销量） |
+| POST | /api/v1/payments/callback | 签名 | 模拟支付网关回调（HMAC 签名 + 时间戳 + 金额校验，重复回调幂等） |
 | GET | /api/v1/admin/dashboard | ✅ 管理员 | 管理后台数据概览与最近订单 |
 | GET | /api/v1/admin/products | ✅ 管理员 | 全部商品（含下架），支持关键词/分类/状态/价格筛选 |
 | GET | /api/v1/admin/orders | ✅ 管理员 | 全部订单分页（支持订单号/收货人/手机号/状态筛选） |
 | GET | /api/v1/admin/orders/:id | ✅ 管理员 | 订单详情（管理员视角） |
+| POST | /api/v1/admin/orders/:id/ship | ✅ 管理员 | 发货（已支付 → 已发货，重复发货返回 409） |
 | GET | /healthz | - | 健康检查 |
 | GET | /metrics | - | Prometheus 指标（`metrics.enabled` 打开时） |
 
-鉴权方式：请求头 `Authorization: Bearer <token>`。
-接口分三档：公开（`-`）、登录用户（`✅`）、管理员（`✅ 管理员`）。
+鉴权方式：请求头 `Authorization: Bearer <token>`（支付回调除外，用 `X-Pay-Timestamp` + `X-Pay-Signature` 验签）。
+接口分三档：公开（`-`）、登录用户（`✅`）、管理员（`✅ 管理员`）；支付回调标为「签名」。
 
 > Docker 部署时，上述接口的外部统一入口为 `http://<gateway-host>:8088/api/v1/...`（Nginx 网关）；管理后台与用户商城等客户端共用该入口，网关默认在 `app1` / `app2` 之间轮询。
 
@@ -499,7 +511,8 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/api/v1/profile `
 | 1xxxx | 10000-10005 | 通用：内部错误、参数错误、404、401、403、限流 |
 | 2xxxx | 20001-20005 | 用户：不存在、已存在、密码错误、token 无效、账号禁用 |
 | 3xxxx | 30001-30008 | 分类与商品：不存在、重名、有子分类/商品、价格非法、库存非法、分类层级超限 |
-| 4xxxx | 40001-40007 | 购物车与订单：项不存在、数量非法、订单不存在、库存不足、已下架、状态非法、购物车为空 |
+| 4xxxx | 40001-40009 | 购物车、订单与地址：项不存在、数量非法、订单不存在、库存不足、已下架、状态非法、购物车为空、幂等请求处理中、收货地址不存在 |
+| 5xxxx | 50001-50002 | 支付回调：验签失败（401）、金额与订单不一致（400） |
 
 ## 测试
 
@@ -515,10 +528,12 @@ go test ./... -race
 cd scripts
 npm install                                    # 仅首次
 npx ts-node --transpile-only db-init.ts        # 建表（幂等）
-npx ts-node --transpile-only smoke.ts          # 73 项端到端断言（含缓存与失效断言）
+npx ts-node --transpile-only smoke.ts          # 81 项端到端断言（含缓存与失效断言）
 npx ts-node --transpile-only load.ts --concurrency 20 --stock 5   # 并发防超卖
 npx ts-node --transpile-only idem-test.ts                        # 幂等键：并发同 key 只下一单
 npx ts-node --transpile-only ratelimit-test.ts                   # 限流：burst 之后返回 429
+npx ts-node --transpile-only pay-test.ts                         # 支付回调：验签、金额、重复回调幂等（17 项）
+npx ts-node --transpile-only address-test.ts                     # 收货地址：CRUD、默认切换、越权、地址快照（24 项）
 ```
 
 详见 [scripts/README.md](scripts/README.md)。
@@ -577,6 +592,13 @@ $env:MALL_METRICS_PATH = "/metrics"
 $env:MALL_RATELIMIT_LOGIN_BURST = "10"
 $env:MALL_RATELIMIT_REGISTER_BURST = "20"
 $env:MALL_RATELIMIT_ORDER_BURST = "50"
+```
+
+支付回调（模拟网关）：
+
+```powershell
+$env:MALL_PAYMENT_CALLBACK_SECRET = "your-secret"
+$env:MALL_PAYMENT_MAX_SKEW = "5m"
 ```
 
 ## 文档

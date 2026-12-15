@@ -70,6 +70,12 @@ const router = createRouter({
       meta: { title: '个人中心', requiresAuth: true },
     },
     {
+      path: '/account/addresses',
+      name: 'addresses',
+      component: () => import('@/views/AddressesView.vue'),
+      meta: { title: '收货地址', requiresAuth: true },
+    },
+    {
       path: '/:pathMatch(.*)*',
       name: 'not-found',
       component: () => import('@/views/NotFoundView.vue'),

@@ -27,6 +27,8 @@ type OrderStats struct {
 	Pending          int64
 	Paid             int64
 	Canceled         int64
+	Shipped          int64
+	Completed        int64
 	SalesAmount      int64
 	TodayOrderTotal  int64
 	TodaySalesAmount int64
@@ -38,6 +40,8 @@ type OrderRepository interface {
 	GetByUserAndID(ctx context.Context, userID, id uint64) (*model.Order, error)
 	// GetByID 按主键查询（含明细），供 MQ 消费者等系统侧使用。
 	GetByID(ctx context.Context, id uint64) (*model.Order, error)
+	// GetByOrderNo 按商户订单号查询（含明细），供支付回调使用。
+	GetByOrderNo(ctx context.Context, orderNo string) (*model.Order, error)
 	ListByUser(ctx context.Context, userID uint64, status *int8, offset, limit int) ([]model.Order, int64, error)
 	// ListAll 管理端订单列表，支持按用户、状态和关键字筛选，不加载明细。
 	ListAll(ctx context.Context, filter OrderFilter) ([]model.Order, int64, error)
@@ -45,6 +49,8 @@ type OrderRepository interface {
 	Stats(ctx context.Context, todayStart time.Time) (OrderStats, error)
 	UpdateStatusCAS(ctx context.Context, userID, id uint64, from, to int8) (int64, error)
 	MarkPaid(ctx context.Context, userID, id uint64, paidAt time.Time) (int64, error)
+	// MarkPaidByOrderNo 支付回调：按商户订单号做 CAS，不校验 user_id（回调方是网关）。
+	MarkPaidByOrderNo(ctx context.Context, orderNo string, paidAt time.Time) (int64, error)
 	// ListExpiredPending 查询创建时间早于 before 的待支付订单（含明细），按 id 升序。
 	ListExpiredPending(ctx context.Context, before time.Time, limit int) ([]model.Order, error)
 	// CancelIfPending 系统取消：只把待支付改成已取消，不校验归属。
@@ -83,6 +89,18 @@ func (r *orderRepository) GetByID(ctx context.Context, id uint64) (*model.Order,
 	if err := database.From(ctx, r.db).
 		Preload("Items").
 		Where("id = ?", id).
+		First(&order).Error; err != nil {
+		return nil, err
+	}
+	return &order, nil
+}
+
+// GetByOrderNo 按商户订单号查询（含明细）。order_no 有唯一索引，查询不会走全表。
+func (r *orderRepository) GetByOrderNo(ctx context.Context, orderNo string) (*model.Order, error) {
+	var order model.Order
+	if err := database.From(ctx, r.db).
+		Preload("Items").
+		Where("order_no = ?", orderNo).
 		First(&order).Error; err != nil {
 		return nil, err
 	}
@@ -154,12 +172,15 @@ func (r *orderRepository) Stats(ctx context.Context, todayStart time.Time) (Orde
 			COUNT(CASE WHEN status = ? THEN 1 END) AS pending,
 			COUNT(CASE WHEN status = ? THEN 1 END) AS paid,
 			COUNT(CASE WHEN status = ? THEN 1 END) AS canceled,
-			COALESCE(SUM(CASE WHEN status = ? THEN total_amount ELSE 0 END), 0) AS sales_amount,
+			COUNT(CASE WHEN status = ? THEN 1 END) AS shipped,
+			COUNT(CASE WHEN status = ? THEN 1 END) AS completed,
+			COALESCE(SUM(CASE WHEN status IN (?, ?, ?) THEN total_amount ELSE 0 END), 0) AS sales_amount,
 			COUNT(CASE WHEN created_at >= ? THEN 1 END) AS today_order_total,
-			COALESCE(SUM(CASE WHEN status = ? AND created_at >= ? THEN total_amount ELSE 0 END), 0) AS today_sales_amount`,
+			COALESCE(SUM(CASE WHEN status IN (?, ?, ?) AND created_at >= ? THEN total_amount ELSE 0 END), 0) AS today_sales_amount`,
 			model.OrderStatusPending, model.OrderStatusPaid, model.OrderStatusCanceled,
-			model.OrderStatusPaid, todayStart,
-			model.OrderStatusPaid, todayStart).
+			model.OrderStatusShipped, model.OrderStatusCompleted,
+			model.OrderStatusPaid, model.OrderStatusShipped, model.OrderStatusCompleted, todayStart,
+			model.OrderStatusPaid, model.OrderStatusShipped, model.OrderStatusCompleted, todayStart).
 		Scan(&stats).Error
 	return stats, err
 }
@@ -178,6 +199,19 @@ func (r *orderRepository) MarkPaid(ctx context.Context, userID, id uint64, paidA
 	result := database.From(ctx, r.db).
 		Model(&model.Order{}).
 		Where("id = ? AND user_id = ? AND status = ?", id, userID, model.OrderStatusPending).
+		Updates(map[string]any{
+			"status":  model.OrderStatusPaid,
+			"paid_at": paidAt,
+		})
+	return result.RowsAffected, result.Error
+}
+
+// MarkPaidByOrderNo 支付回调：按商户订单号做 CAS，不校验 user_id。
+// 与 MarkPaid 一样保留状态条件，并发重复回调只会有一次 affected=1。
+func (r *orderRepository) MarkPaidByOrderNo(ctx context.Context, orderNo string, paidAt time.Time) (int64, error) {
+	result := database.From(ctx, r.db).
+		Model(&model.Order{}).
+		Where("order_no = ? AND status = ?", orderNo, model.OrderStatusPending).
 		Updates(map[string]any{
 			"status":  model.OrderStatusPaid,
 			"paid_at": paidAt,

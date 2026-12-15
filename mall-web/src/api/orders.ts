@@ -27,4 +27,8 @@ export const orderApi = {
   cancel(id: number) {
     return request<null>({ url: `/orders/${id}/cancel`, method: 'post' })
   },
+  /** 确认收货：已发货 → 已完成。 */
+  confirm(id: number) {
+    return request<null>({ url: `/orders/${id}/confirm`, method: 'post' })
+  },
 }

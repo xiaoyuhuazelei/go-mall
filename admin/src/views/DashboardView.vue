@@ -58,7 +58,7 @@ const kpis = computed<KpiCard[]>(() => {
     {
       label: '订单总数',
       value: formatNumber(data.order_total),
-      sub: `待支付 ${formatNumber(data.order_pending)} · 已支付 ${formatNumber(data.order_paid)}`,
+      sub: `待支付 ${formatNumber(data.order_pending)} · 待发货 ${formatNumber(data.order_paid)} · 已发货 ${formatNumber(data.order_shipped)} · 已完成 ${formatNumber(data.order_completed)}`,
       icon: Tickets,
       tone: 'amber',
     },
@@ -93,7 +93,9 @@ const orderSegments = computed(() => {
   if (!data) return []
   return [
     { key: 'pending', label: '待支付', value: data.order_pending, color: '#f59e0b' },
-    { key: 'paid', label: '已支付', value: data.order_paid, color: '#10b981' },
+    { key: 'paid', label: '待发货', value: data.order_paid, color: '#10b981' },
+    { key: 'shipped', label: '已发货', value: data.order_shipped, color: '#3b82f6' },
+    { key: 'completed', label: '已完成', value: data.order_completed, color: '#8b5cf6' },
     { key: 'canceled', label: '已取消', value: data.order_canceled, color: '#94a3b8' },
   ]
 })

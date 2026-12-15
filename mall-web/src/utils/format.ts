@@ -37,11 +37,13 @@ export function firstChar(value: string | null | undefined): string {
   return trimmed ? trimmed.slice(0, 1).toUpperCase() : 'M'
 }
 
-export type OrderTone = 'pending' | 'paid' | 'canceled'
+export type OrderTone = 'pending' | 'paid' | 'canceled' | 'shipped' | 'completed'
 
 export function orderTone(status: OrderStatus): OrderTone {
   if (status === 1) return 'paid'
   if (status === 2) return 'canceled'
+  if (status === 3) return 'shipped'
+  if (status === 4) return 'completed'
   return 'pending'
 }
 

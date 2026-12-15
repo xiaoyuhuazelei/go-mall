@@ -150,6 +150,59 @@ func (ctl *OrderController) Cancel(c *gin.Context) {
 	response.OK(c, nil)
 }
 
+// PayCallback POST /api/v1/payments/callback
+// 支付网关回调：不做用户鉴权，身份由 PaySignature 中间件保证，重放由时间戳窗口限制。
+// 只要返回 2xx，网关就认为已收到；业务失败用 4xx/5xx 让网关重试或人工介入。
+func (ctl *OrderController) PayCallback(c *gin.Context) {
+	var req dto.PaymentCallbackReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "参数校验失败"))
+		return
+	}
+
+	if err := ctl.orders.HandlePaymentCallback(c.Request.Context(), req); err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, nil)
+}
+
+// ConfirmReceipt POST /api/v1/orders/:id/confirm
+func (ctl *OrderController) ConfirmReceipt(c *gin.Context) {
+	userID, ok := ctxdata.UserID(c)
+	if !ok {
+		response.Fail(c, errs.New(errs.CodeUnauthorized, ""))
+		return
+	}
+
+	var uri dto.IDReq
+	if err := c.ShouldBindUri(&uri); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "订单 ID 非法"))
+		return
+	}
+
+	if err := ctl.orders.ConfirmReceipt(c.Request.Context(), userID, uri.ID); err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, nil)
+}
+
+// Ship POST /api/v1/admin/orders/:id/ship
+func (ctl *OrderController) Ship(c *gin.Context) {
+	var uri dto.IDReq
+	if err := c.ShouldBindUri(&uri); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "订单 ID 非法"))
+		return
+	}
+
+	if err := ctl.orders.Ship(c.Request.Context(), uri.ID); err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, nil)
+}
+
 // Pay POST /api/v1/orders/:id/pay
 func (ctl *OrderController) Pay(c *gin.Context) {
 	userID, ok := ctxdata.UserID(c)

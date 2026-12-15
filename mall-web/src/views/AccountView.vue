@@ -31,6 +31,8 @@ const orderStats = reactive({
   pending: 0,
   paid: 0,
   canceled: 0,
+  shipped: 0,
+  completed: 0,
 })
 
 const avatarText = computed(() => firstChar(auth.displayName))
@@ -46,10 +48,22 @@ const stats = computed(() => [
     to: { name: 'orders', query: { status: '0' } },
   },
   {
-    label: '已支付',
+    label: '待发货',
     value: orderStats.paid,
-    hint: '已完成的订单',
+    hint: '已支付，等商家发货',
     to: { name: 'orders', query: { status: '1' } },
+  },
+  {
+    label: '已发货',
+    value: orderStats.shipped,
+    hint: '收货后记得确认',
+    to: { name: 'orders', query: { status: '3' } },
+  },
+  {
+    label: '已完成',
+    value: orderStats.completed,
+    hint: '确认收货的订单',
+    to: { name: 'orders', query: { status: '4' } },
   },
   {
     label: '已取消',
@@ -59,7 +73,12 @@ const stats = computed(() => [
   },
   {
     label: '全部订单',
-    value: orderStats.pending + orderStats.paid + orderStats.canceled,
+    value:
+      orderStats.pending +
+      orderStats.paid +
+      orderStats.shipped +
+      orderStats.completed +
+      orderStats.canceled,
     hint: '每一笔都在这里',
     to: { name: 'orders' },
   },
@@ -77,20 +96,24 @@ async function loadProfile(): Promise<void> {
   }
 }
 
-// 后端没有「个人中心统计」接口：用 3 次 size=1 的列表请求拿状态数量，再取最近 3 单。
+// 后端没有「个人中心统计」接口：用 5 次 size=1 的列表请求拿状态数量，再取最近 3 单。
 async function loadSummary(): Promise<void> {
   summaryLoading.value = true
   summaryError.value = ''
   try {
-    const [pending, paid, canceled, recent] = await Promise.all([
+    const [pending, paid, canceled, shipped, completed, recent] = await Promise.all([
       orderApi.list({ page: 1, size: 1, status: 0 }),
       orderApi.list({ page: 1, size: 1, status: 1 }),
       orderApi.list({ page: 1, size: 1, status: 2 }),
+      orderApi.list({ page: 1, size: 1, status: 3 }),
+      orderApi.list({ page: 1, size: 1, status: 4 }),
       orderApi.list({ page: 1, size: 3 }),
     ])
     orderStats.pending = pending.total
     orderStats.paid = paid.total
     orderStats.canceled = canceled.total
+    orderStats.shipped = shipped.total
+    orderStats.completed = completed.total
     recentOrders.value = recent.list
   } catch (err) {
     summaryError.value = getErrorMessage(err)
@@ -147,6 +170,10 @@ onMounted(() => {
             <RouterLink :to="{ name: 'products' }" class="btn btn--primary">
               继续逛逛
               <AppIcon name="arrow-right" :size="16" />
+            </RouterLink>
+            <RouterLink :to="{ name: 'addresses' }" class="btn btn--ghost btn--sm">
+              <AppIcon name="map-pin" :size="15" />
+              收货地址
             </RouterLink>
             <button type="button" class="account-logout" @click="logout">
               <AppIcon name="logout" :size="16" />

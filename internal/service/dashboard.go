@@ -58,10 +58,12 @@ func (s *DashboardService) Overview(ctx context.Context) (*dto.DashboardResp, er
 		ProductOnShelf:  productStats.OnShelf,
 		ProductOffShelf: productStats.OffShelf,
 
-		OrderTotal:    orderStats.Total,
-		OrderPending:  orderStats.Pending,
-		OrderPaid:     orderStats.Paid,
-		OrderCanceled: orderStats.Canceled,
+		OrderTotal:     orderStats.Total,
+		OrderPending:   orderStats.Pending,
+		OrderPaid:      orderStats.Paid,
+		OrderCanceled:  orderStats.Canceled,
+		OrderShipped:   orderStats.Shipped,
+		OrderCompleted: orderStats.Completed,
 
 		SalesAmount:      utils.FormatPrice(orderStats.SalesAmount),
 		TodayOrderTotal:  orderStats.TodayOrderTotal,

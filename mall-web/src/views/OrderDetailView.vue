@@ -25,12 +25,29 @@ const error = ref('')
 const notFound = ref(false)
 const paying = ref(false)
 const canceling = ref(false)
+const confirming = ref(false)
 
 // 下单成功后结算页会带 created=1 跳转过来，用于展示一次性的成功提示。
 const created = computed(() => route.query.created === '1')
 const itemCount = computed(() =>
   (order.value?.items || []).reduce((total, item) => total + item.quantity, 0),
 )
+const headline = computed(() => {
+  switch (order.value?.status) {
+    case 0:
+      return '等待你来支付'
+    case 1:
+      return '已经支付成功'
+    case 2:
+      return '这笔订单已取消'
+    case 3:
+      return '包裹已发出'
+    case 4:
+      return '订单已完成'
+    default:
+      return ''
+  }
+})
 
 async function load(): Promise<void> {
   const id = Number(route.params.id)
@@ -89,6 +106,21 @@ async function cancelOrder(): Promise<void> {
     toast.error(getErrorMessage(err))
   } finally {
     canceling.value = false
+  }
+}
+
+async function confirmReceipt(): Promise<void> {
+  if (!order.value) return
+  if (!window.confirm('确认已经收到商品了吗？确认后订单将完成。')) return
+  confirming.value = true
+  try {
+    await orderApi.confirm(order.value.id)
+    toast.success('已确认收货，订单完成')
+    await load()
+  } catch (err) {
+    toast.error(getErrorMessage(err))
+  } finally {
+    confirming.value = false
   }
 }
 
@@ -161,7 +193,7 @@ watch(
               <div class="order-overview__top">
                 <div>
                   <OrderStatusBadge :status="order.status" :text="order.status_text" />
-                  <h2>{{ order.status === 0 ? '等待你来支付' : order.status === 1 ? '已经支付成功' : '这笔订单已取消' }}</h2>
+                  <h2>{{ headline }}</h2>
                   <p>
                     订单号 {{ order.order_no }} · 下单于 {{ formatDate(order.created_at) }}
                   </p>
@@ -190,7 +222,20 @@ watch(
                   {{ canceling ? '取消中…' : '取消订单' }}
                 </button>
               </div>
-              <p v-else-if="order.status === 1" class="order-overview__paid">
+              <div v-else-if="order.status === 3" class="order-overview__actions">
+                <button
+                  type="button"
+                  class="btn btn--primary btn--lg"
+                  :disabled="confirming"
+                  @click="confirmReceipt"
+                >
+                  {{ confirming ? '处理中…' : '确认收货' }}
+                </button>
+              </div>
+              <p
+                v-if="order.status === 1 || order.status === 3 || order.status === 4"
+                class="order-overview__paid"
+              >
                 <AppIcon name="check" :size="15" /> 支付时间：{{ formatDate(order.paid_at) }}
               </p>
             </section>

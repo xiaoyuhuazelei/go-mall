@@ -1,5 +1,5 @@
 # 本地商城开发/构建包装器：只在当前 PowerShell 进程把 nvm 中的 Node 22.10.0 放到 PATH 前面。
-# 不会修改 nvm 全局选中的版本，也不会影响其它终端。
+# 不会修改 nvm 全局选中的版本，也不会影响其它终端；内部固定调用 npm.cmd，避免 npm.ps1 被执行策略拦截。
 [CmdletBinding()]
 param(
   [Parameter(Position = 0)]
