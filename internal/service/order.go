@@ -276,6 +276,7 @@ type appliedCoupon struct {
 //   - 必须属于当前用户、未使用、在有效期内，且订单商品小计达到门槛；
 //   - 停发只影响领取，不影响已领取的券使用；
 //   - 优惠不超过商品小计（管理端已要求门槛 > 优惠金额，这里是防御性兜底）。
+//
 // 真正把券标记为已使用是在订单插入之后，由同一事务内的 CAS UPDATE 完成。
 func (s *OrderService) resolveCoupon(
 	ctx context.Context,
