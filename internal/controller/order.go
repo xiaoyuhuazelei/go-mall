@@ -72,6 +72,41 @@ func (ctl *OrderController) List(c *gin.Context) {
 	response.Page(c, dto.NewOrderRespList(list), total, page.Page, page.Size)
 }
 
+// AdminList GET /api/v1/admin/orders
+func (ctl *OrderController) AdminList(c *gin.Context) {
+	var req dto.AdminOrderListReq
+	if err := c.ShouldBindQuery(&req); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "查询参数非法"))
+		return
+	}
+
+	page := dto.PageReq{Page: req.Page, Size: req.Size}
+	page.Normalize()
+
+	list, total, err := ctl.orders.AdminList(c.Request.Context(), req)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.Page(c, dto.NewOrderRespList(list), total, page.Page, page.Size)
+}
+
+// AdminGet GET /api/v1/admin/orders/:id
+func (ctl *OrderController) AdminGet(c *gin.Context) {
+	var uri dto.IDReq
+	if err := c.ShouldBindUri(&uri); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "订单 ID 非法"))
+		return
+	}
+
+	order, err := ctl.orders.AdminGet(c.Request.Context(), uri.ID)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, dto.NewOrderResp(order))
+}
+
 // Get GET /api/v1/orders/:id
 func (ctl *OrderController) Get(c *gin.Context) {
 	userID, ok := ctxdata.UserID(c)

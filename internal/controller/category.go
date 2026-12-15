@@ -44,6 +44,16 @@ func (ctl *CategoryController) List(c *gin.Context) {
 	response.OK(c, dto.NewCategoryRespList(list))
 }
 
+// Tree GET /api/v1/categories/tree
+func (ctl *CategoryController) Tree(c *gin.Context) {
+	tree, err := ctl.categories.Tree(c.Request.Context())
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, tree)
+}
+
 // Update PUT /api/v1/categories/:id
 func (ctl *CategoryController) Update(c *gin.Context) {
 	var uri dto.IDReq

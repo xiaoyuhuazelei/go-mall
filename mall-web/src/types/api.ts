@@ -1,0 +1,138 @@
+/**
+ * 后端 HTTP 接口的数据结构约定。
+ *
+ * - 所有响应都包在 ApiEnvelope 中，request() 负责解包 data 并统一抛错；
+ * - 金额统一使用「元」字符串，前端展示前通过 formatPrice 格式化、参与计算前统一解析；
+ * - 状态枚举与后端 model 保持一致：商品 0 下架 / 1 上架，订单 0 待支付 / 1 已支付 / 2 已取消。
+ */
+export interface ApiEnvelope<T> {
+  code: number
+  message: string
+  data: T
+  request_id?: string
+}
+
+export interface PageResult<T> {
+  list: T[]
+  total: number
+  page: number
+  size: number
+}
+
+export type ProductStatus = 0 | 1
+export type OrderStatus = 0 | 1 | 2
+
+export interface User {
+  id: number
+  username: string
+  nickname: string
+  email?: string
+  status: 0 | 1
+  role: 0 | 1
+  created_at: string
+}
+
+export interface LoginPayload {
+  username: string
+  password: string
+}
+
+export interface LoginResult {
+  token: string
+  expires_at: string
+  user: User
+}
+
+export interface RegisterPayload {
+  username: string
+  password: string
+  nickname?: string
+  email?: string
+}
+
+export interface CategoryNode {
+  id: number
+  parent_id: number
+  name: string
+  sort: number
+  status: 0 | 1
+  children: CategoryNode[]
+}
+
+export interface Product {
+  id: number
+  category_id: number
+  category_name: string
+  name: string
+  description: string
+  price: string
+  stock: number
+  sales: number
+  cover_url: string
+  status: ProductStatus
+  created_at: string
+}
+
+export type ProductSort = 'created_at' | 'price' | 'sales'
+
+export interface ProductQuery {
+  page?: number
+  size?: number
+  keyword?: string
+  category_id?: number
+  min_price?: string
+  max_price?: string
+  sort?: ProductSort
+  order?: 'asc' | 'desc'
+}
+
+export interface CartItem {
+  id: number
+  product_id: number
+  product_name: string
+  price: string
+  quantity: number
+  amount: string
+  stock: number
+  status: ProductStatus
+  available: boolean
+  created_at: string
+}
+
+export interface OrderItem {
+  product_id: number
+  product_name: string
+  price: string
+  quantity: number
+  amount: string
+}
+
+export interface Order {
+  id: number
+  order_no: string
+  user_id: number
+  total_amount: string
+  status: OrderStatus
+  status_text: string
+  receiver_name: string
+  receiver_phone: string
+  receiver_address: string
+  remark: string
+  paid_at?: string | null
+  items?: OrderItem[]
+  created_at: string
+}
+
+export interface OrderQuery {
+  page?: number
+  size?: number
+  status?: OrderStatus
+}
+
+export interface CreateOrderPayload {
+  cart_item_ids: number[]
+  receiver_name: string
+  receiver_phone: string
+  receiver_address: string
+  remark: string
+}

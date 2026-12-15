@@ -32,6 +32,8 @@ const (
 	CodeProductNotFound     Code = 30005
 	CodePriceInvalid        Code = 30006
 	CodeStockInvalid        Code = 30007
+	// CodeCategoryDepthExceeded 分类层级超过上限（默认 3 级）
+	CodeCategoryDepthExceeded Code = 30008
 
 	CodeCartItemNotFound    Code = 40001
 	CodeCartQuantityInvalid Code = 40002
@@ -64,6 +66,7 @@ var defaultMessages = map[Code]string{
 	CodeProductNotFound:     "商品不存在",
 	CodePriceInvalid:        "价格格式不正确",
 	CodeStockInvalid:        "库存数量不合法",
+	CodeCategoryDepthExceeded: "分类层级不能超过 3 级",
 	CodeCartItemNotFound:    "购物车项不存在",
 	CodeCartQuantityInvalid: "购物车数量必须在 1~99 之间",
 	CodeOrderNotFound:       "订单不存在",
@@ -144,7 +147,7 @@ func HTTPStatus(code Code) int {
 		return http.StatusNotFound
 	case CodeCategoryNameExists:
 		return http.StatusConflict
-	case CodeCategoryHasChildren, CodeCategoryHasProducts, CodePriceInvalid, CodeStockInvalid:
+	case CodeCategoryHasChildren, CodeCategoryHasProducts, CodePriceInvalid, CodeStockInvalid, CodeCategoryDepthExceeded:
 		return http.StatusBadRequest
 	case CodeCartItemNotFound, CodeOrderNotFound:
 		return http.StatusNotFound

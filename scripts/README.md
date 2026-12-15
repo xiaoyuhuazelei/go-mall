@@ -37,7 +37,12 @@ npx ts-node --transpile-only smoke.ts
 全部通过：N 项检查
 ```
 
-> N 随脚本演进变化，当前 69 项。
+> N 随脚本演进变化，当前 73 项。
+
+> **管理接口需要管理员角色**。smoke / load / idem-test 会用 `docker exec` 执行
+> `UPDATE users SET role=1 WHERE username='...'` 给自己注册的卖家账号授权（生产由运维执行同样的 SQL）。
+> 所以脚本机器上要能访问 MySQL 容器；容器名/账号密码可用 `--mysql-container`、`--mysql-user`、
+> `--mysql-password`、`--mysql-db` 调整，默认 `mall-mysql` / `root` / `123456` / `mall`。
 
 ---
 
@@ -55,6 +60,9 @@ npx ts-node --transpile-only smoke.ts --keep-data
 
 # 指定容器名 / root 密码
 npx ts-node --transpile-only db-init.ts --container mall-mysql --root-password 123456
+
+# 脚本授予管理员用的 MySQL 连接（默认 mall-mysql / root / 123456 / mall）
+npx ts-node --transpile-only smoke.ts --mysql-container mall-mysql --mysql-password 123456
 ```
 
 ## 三、npm script 简写
@@ -65,6 +73,7 @@ npm run db:init      # 等价于 npx ts-node --transpile-only db-init.ts
 npm run smoke        # 等价于 npx ts-node --transpile-only smoke.ts
 npm run mq-test      # 等价于 npx ts-node --transpile-only mq-test.ts
 npm run idem-test    # 幂等键：并发同 key 只生成一笔订单
+npm run ratelimit-test  # 限流：burst 之后返回 429
 npm run reset -- --yes   # 清库（数据库 + Redis + RocketMQ）
 npm run typecheck    # tsc --noEmit，做完整类型检查
 ```
@@ -272,3 +281,35 @@ docker exec mall-rocketmq-broker sh -c "command -v mqadmin; ls /home/rocketmq/ro
 ```powershell
 docker exec mall-rocketmq-broker sh -c "mqadmin deleteTopic -n namesrv:9876 -c DefaultCluster -t mall_order_timeout; echo EXIT=$?"
 ```
+
+## 十、接口限流测试（ratelimit-test.ts）
+
+```powershell
+cd scripts
+npx ts-node --transpile-only ratelimit-test.ts
+```
+
+前置：服务已启动，且 `ratelimit.enabled=true`。
+
+断言：
+
+| 场景 | 预期 |
+| --- | --- |
+| 登录连续尝试 `login_burst + 3` 次 | 前 `login_burst` 次放行（401），之后 `429 / 10005` |
+| 429 响应 | 带 `Retry-After`，`X-RateLimit-Remaining: 0` |
+| 下单连续 `order_burst + 30` 次并发请求（空购物车） | 至少放行 `order_burst` 次，其余 429 |
+| 另一个用户下单 | 不受影响（限流按用户） |
+
+脚本参数需与配置一致，改过配置就带上：
+
+```powershell
+npx ts-node --transpile-only ratelimit-test.ts --login-burst 10 --order-burst 50 `
+  --login-rate 5 --order-rate 20
+```
+
+说明：
+
+1. 登录限流按 **IP**，本机测试都算 `127.0.0.1` 一个桶。脚本开始前会等 `burst / rate + 1.5s` 让桶回满，
+   所以跑之前别手动狂点登录，否则第一次断言可能是 429；
+2. 下单测试用的是「必然业务失败」的空购物车请求（`cart_item_ids: [999999]`），只验证限流计数，不会产生订单数据；
+3. 整轮大约 10 秒，主要花在等两个桶回满。

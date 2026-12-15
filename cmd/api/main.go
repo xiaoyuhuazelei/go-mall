@@ -26,6 +26,7 @@ import (
 	"mall/pkg/logger"
 	"mall/pkg/metrics"
 	"mall/pkg/mq"
+	"mall/pkg/ratelimit"
 	"mall/pkg/stock"
 	"mall/pkg/utils"
 )
@@ -217,6 +218,9 @@ func run() error {
 
 	cartCtl := controller.NewCartController(cartSvc)
 	orderCtl := controller.NewOrderController(orderSvc)
+	dashboardCtl := controller.NewDashboardController(
+		service.NewDashboardService(userRepo, productRepo, orderRepo),
+	)
 
 	// RocketMQ 消费者：消费延迟消息触发超时取消，失败同样降级
 	var orderConsumer mq.Consumer
@@ -272,6 +276,13 @@ func run() error {
 	// 7. HTTP
 	gin.SetMode(cfg.Server.Mode)
 	engine := gin.New()
+
+	// 限流：登录按 IP、下单按用户；Redis 不可用时中间件 fail-open
+	var limiter *ratelimit.Limiter
+	if cfg.RateLimit.Enabled {
+		limiter = ratelimit.New(cacheClient, cfg.Redis.KeyPrefix)
+	}
+
 	router.New(engine, &router.Handlers{
 		Auth:       authCtl,
 		Users:      userCtl,
@@ -279,9 +290,15 @@ func run() error {
 		Products:   productCtl,
 		Cart:       cartCtl,
 		Orders:     orderCtl,
+		Dashboard:  dashboardCtl,
 	}, tokenManager, router.Options{
-		Metrics:     metricsReg,
-		MetricsPath: cfg.Metrics.Path,
+		Metrics:       metricsReg,
+		MetricsPath:   cfg.Metrics.Path,
+		Users:         userRepo,
+		Limiter:       limiter,
+		LoginLimit:    ratelimit.Rule{Rate: cfg.RateLimit.LoginRate, Burst: cfg.RateLimit.LoginBurst},
+		RegisterLimit: ratelimit.Rule{Rate: cfg.RateLimit.RegisterRate, Burst: cfg.RateLimit.RegisterBurst},
+		OrderLimit:    ratelimit.Rule{Rate: cfg.RateLimit.OrderRate, Burst: cfg.RateLimit.OrderBurst},
 	})
 
 	srv := &http.Server{

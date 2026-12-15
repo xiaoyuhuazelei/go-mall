@@ -16,10 +16,19 @@ type ProductFilter struct {
 	Limit      int
 	Keyword    string
 	CategoryID uint64
-	MinPrice   *int64
-	MaxPrice   *int64
-	Status     *int8
-	OrderBy    string
+	// CategoryIDs 非空时优先使用（父分类展开后的全部子孙 id，含自身）
+	CategoryIDs []uint64
+	MinPrice    *int64
+	MaxPrice    *int64
+	Status      *int8
+	OrderBy     string
+}
+
+// ProductStats 商品概览统计。
+type ProductStats struct {
+	Total    int64
+	OnShelf  int64
+	OffShelf int64
 }
 
 // ProductRepository 商品数据访问。
@@ -38,6 +47,8 @@ type ProductRepository interface {
 	ListForStockSync(ctx context.Context, afterID uint64, limit int) ([]model.Product, error)
 	// Exists 商品是否存在（不含软删除），用于区分「已删除」与「数据不一致」。
 	Exists(ctx context.Context, id uint64) (bool, error)
+	// Stats 商品总数与上下架数量，供管理端概览使用。
+	Stats(ctx context.Context) (ProductStats, error)
 }
 
 type productRepository struct {
@@ -80,7 +91,10 @@ func (r *productRepository) List(ctx context.Context, filter ProductFilter) ([]m
 		if filter.Keyword != "" {
 			query = query.Where("name LIKE ?", "%"+filter.Keyword+"%")
 		}
-		if filter.CategoryID > 0 {
+		if len(filter.CategoryIDs) > 0 {
+			// 服务层按分类树展开：选父分类时把子孙分类的商品一起查出来
+			query = query.Where("category_id IN ?", filter.CategoryIDs)
+		} else if filter.CategoryID > 0 {
 			query = query.Where("category_id = ?", filter.CategoryID)
 		}
 		if filter.MinPrice != nil {
@@ -165,6 +179,18 @@ func (r *productRepository) Exists(ctx context.Context, id uint64) (bool, error)
 		return false, err
 	}
 	return count > 0, nil
+}
+
+func (r *productRepository) Stats(ctx context.Context) (ProductStats, error) {
+	var stats ProductStats
+	err := database.From(ctx, r.db).
+		Model(&model.Product{}).
+		Select(`COUNT(*) AS total,
+			COUNT(CASE WHEN status = ? THEN 1 END) AS on_shelf,
+			COUNT(CASE WHEN status = ? THEN 1 END) AS off_shelf`,
+			model.ProductStatusOnShelf, model.ProductStatusOffShelf).
+		Scan(&stats).Error
+	return stats, err
 }
 
 // LockStock 下单锁库存：可售库存 → 锁定库存。

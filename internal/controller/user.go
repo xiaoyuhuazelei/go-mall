@@ -5,6 +5,7 @@ import (
 
 	"mall/internal/dto"
 	"mall/internal/service"
+	"mall/pkg/ctxdata"
 	"mall/pkg/errs"
 	"mall/pkg/response"
 )
@@ -50,19 +51,74 @@ func (ctl *UserController) Get(c *gin.Context) {
 	response.OK(c, dto.NewUserResp(user))
 }
 
-// List GET /api/v1/users?page=1&size=10
+// List GET /api/v1/users?page=1&size=10&keyword=&status=&role=
 func (ctl *UserController) List(c *gin.Context) {
-	var req dto.PageReq
+	var req dto.UserListReq
 	if err := c.ShouldBindQuery(&req); err != nil {
-		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "分页参数非法"))
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "查询参数非法"))
 		return
 	}
-	req.Normalize()
+	page := dto.PageReq{Page: req.Page, Size: req.Size}
+	page.Normalize()
 
-	list, total, err := ctl.users.List(c.Request.Context(), req)
+	list, total, err := ctl.users.ListAdmin(c.Request.Context(), req)
 	if err != nil {
 		response.Fail(c, err)
 		return
 	}
-	response.Page(c, dto.NewUserRespList(list), total, req.Page, req.Size)
+	response.Page(c, dto.NewUserRespList(list), total, page.Page, page.Size)
+}
+
+// UpdateStatus PATCH /api/v1/users/:id/status
+func (ctl *UserController) UpdateStatus(c *gin.Context) {
+	operatorID, ok := ctxdata.UserID(c)
+	if !ok {
+		response.Fail(c, errs.New(errs.CodeUnauthorized, ""))
+		return
+	}
+
+	var uri dto.IDReq
+	if err := c.ShouldBindUri(&uri); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "用户 ID 非法"))
+		return
+	}
+
+	var req dto.UpdateUserStatusReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "参数校验失败"))
+		return
+	}
+
+	if err := ctl.users.UpdateStatus(c.Request.Context(), operatorID, uri.ID, req.Status); err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, nil)
+}
+
+// UpdateRole PATCH /api/v1/users/:id/role
+func (ctl *UserController) UpdateRole(c *gin.Context) {
+	operatorID, ok := ctxdata.UserID(c)
+	if !ok {
+		response.Fail(c, errs.New(errs.CodeUnauthorized, ""))
+		return
+	}
+
+	var uri dto.IDReq
+	if err := c.ShouldBindUri(&uri); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "用户 ID 非法"))
+		return
+	}
+
+	var req dto.UpdateUserRoleReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "参数校验失败"))
+		return
+	}
+
+	if err := ctl.users.UpdateRole(c.Request.Context(), operatorID, uri.ID, req.Role); err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, nil)
 }

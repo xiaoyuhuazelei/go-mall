@@ -1,0 +1,152 @@
+# Mall Web
+
+`go-mall` 的用户商城前端：Vue 3 + TypeScript + Vite + Pinia + Vue Router + Axios。
+
+它复用后端已有的公开、登录与订单接口，不新增收藏、地址簿、修改个人资料等后端能力。视觉上使用独立的商城风格：奶油底色、朱红与琥珀点缀、衬线标题、自绘商品封面占位图和移动优先的底部导航，不套用管理后台的 Element Plus 外观。
+
+## 功能
+
+- 首页：主视觉、分类入口、本周精选、新到好物、购物提示
+- 分类与搜索：按分类树筛选、关键词搜索、价格区间、排序、分页
+- 商品详情：价格、库存、销量、数量选择、加入购物车、立即购买、同分类推荐
+- 购物车：选择商品、全选、修改数量、删除、清空、结算清单
+- 结算下单：填写收货人/手机号/地址/备注，带 `Idempotency-Key` 提交订单
+- 订单：订单列表、状态筛选、订单详情、模拟支付、取消
+- 账号：注册、登录、个人中心、订单概览、退出登录
+- 登录态：JWT 存 `localStorage`；401 自动清理并带着当前地址回到登录页
+- 响应式：桌面端完整导航，移动端底部 Tab Bar 与移动搜索
+
+## 环境要求
+
+- Node.js **18.18+**（`vue-tsc` 需要）；仓库本地的 `start-dev` 脚本默认使用 nvm-windows 中的 **22.10.0**
+- npm 9+
+- 后端 `go-mall` 已启动，默认 `http://127.0.0.1:8080`
+
+> Docker 构建使用 `node:20-alpine`，不依赖宿主机 nvm 版本。
+
+## 本地启动
+
+先启动后端（只启 MySQL/Redis 后 `go run`，或用 Compose 的 `app1`），再启动前端：
+
+```powershell
+cd E:\wxworkspace\mall\mall-web
+npm install
+npm run dev
+```
+
+打开 <http://localhost:5174/>。开发服务器使用根路径 `/`，Vite 会把 `/api` 代理到 `http://127.0.0.1:8080`。
+
+商城没有演示买家账号，可以直接在注册页创建；注册成功后会使用刚创建的账号自动登录。
+
+### nvm-windows：只让当前进程使用 Node 22.10.0
+
+```powershell
+cd E:\wxworkspace\mall\mall-web
+
+.\start-dev.cmd install         # npm install（首次会生成 package-lock.json）
+.\start-dev.cmd                 # npm run dev
+.\start-dev.cmd typecheck       # vue-tsc --noEmit
+.\start-dev.cmd build           # 类型检查 + 生产构建
+.\start-dev.cmd preview         # 预览构建产物
+
+# 如果 22.10.0 不在默认路径，可临时指定 nvm 中已安装的版本
+$env:MALL_WEB_NODE_VERSION = '20.19.5'
+.\start-dev.cmd
+```
+
+脚本只调整当前 PowerShell 进程的 `PATH`，不改 `nvm` 全局选中的版本；首次运行且没有 `node_modules` 时会自动安装依赖。也可以直接运行脚本：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-dev.ps1 dev
+```
+
+### 环境变量
+
+复制 `.env.example` 为 `.env` 后按需修改：
+
+```dotenv
+VITE_API_BASE_URL=/api/v1
+VITE_API_PROXY_TARGET=http://127.0.0.1:8080
+# VITE_BASE_PATH=/mall/
+```
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `VITE_API_BASE_URL` | `/api/v1` | 浏览器请求的 API 基地址；生产环境与 Nginx 同源 |
+| `VITE_API_PROXY_TARGET` | `http://127.0.0.1:8080` | 本地开发/预览时 `/api` 的代理目标 |
+| `VITE_BASE_PATH` | 开发 `/`，生产 `/mall/` | 覆盖 Vite base |
+
+## 常用脚本
+
+```bash
+npm run dev        # 开发服务器，默认 5174
+npm run typecheck  # vue-tsc 类型检查
+npm run build      # vue-tsc + vite build，产物在 dist/（base /mall/）
+npm run preview    # 预览 dist/，默认 4174，路径 /mall/
+```
+
+首轮安装后建议把 `package-lock.json` 一起提交，Docker 构建会自动优先执行 `npm ci`。
+
+## 页面与接口
+
+| 页面 | 路由 | 主要接口 |
+| --- | --- | --- |
+| 首页 | `/` | `GET /api/v1/products`、`GET /api/v1/categories/tree` |
+| 全部商品 | `/products` | `GET /api/v1/products`、`GET /api/v1/categories/tree` |
+| 商品详情 | `/products/:id` | `GET /api/v1/products/:id`、`GET /api/v1/products`（推荐） |
+| 购物车 | `/cart` | `GET/POST/PUT/DELETE /api/v1/cart*` |
+| 确认订单 | `/checkout` | `GET /api/v1/cart`、`POST /api/v1/orders` |
+| 我的订单 | `/orders` | `GET /api/v1/orders`、`POST /api/v1/orders/:id/pay`、`POST /api/v1/orders/:id/cancel` |
+| 订单详情 | `/orders/:id` | `GET /api/v1/orders/:id`、支付、取消 |
+| 登录/注册 | `/login`、`/register` | `POST /api/v1/auth/login`、`POST /api/v1/users` |
+| 个人中心 | `/account` | `GET /api/v1/profile`、`GET /api/v1/orders`（聚合订单数） |
+
+说明：
+
+- 只使用后端既有接口，没有新增或修改后端 API；
+- 订单列表接口目前不返回商品明细，列表页展示订单号、状态、金额和收货信息，商品明细在订单详情页查看；
+- 下单时前端生成 `Idempotency-Key` 并暂存在 `sessionStorage`，同一标签页刷新后仍会复用；下单成功后清除，重复请求由后端返回同一订单；
+- 收货信息保存在 `sessionStorage` 仅用于本次结算回填，不写入本地用户配置；
+- 商品 `cover_url` 为空时使用自绘封面占位图；购物车、订单明细缺少分类/封面字段时同样使用占位图。
+
+## 生产构建与部署
+
+```powershell
+cd E:\wxworkspace\mall
+docker compose -f deploy/docker-compose.yml up -d --build --remove-orphans
+```
+
+部署链路：
+
+```text
+mall-web 源码
+  └─ mall-build（一次性 Node 20 构建任务，生产 base=/mall/）
+       └─ 写入命名卷 mall-dist
+            └─ 独立 nginx 网关只读挂载到 /usr/share/nginx/html/mall
+```
+
+- `mall-web/Dockerfile` 的 `builder` 阶段只负责生成 `/app/dist`，最终仍由共享的 Nginx 提供静态文件和 `/api/` 反向代理；
+- `mall-build` 构建完成后退出，不作为常驻容器；运行时仍然只有一个 Nginx 容器；
+- 访问地址：<http://127.0.0.1:8088/mall/>；
+- `/mall/` 使用 history 路由，Nginx 已配置 `try_files ... /mall/index.html` 回退；
+- 修改商城源码后重新执行 `docker compose ... up -d --build`；
+- 修改 Nginx 配置的替换、校验与热加载方法见 [deploy/nginx/README.md](../deploy/nginx/README.md)。
+
+## 目录结构
+
+```text
+mall-web/
+├─ src/
+│  ├─ api/            Axios 实例与按领域拆分的接口
+│  ├─ components/     商品卡、商品占位图、页头页脚、Toast、分页等
+│  ├─ router/         路由与登录守卫
+│  ├─ stores/         auth / cart / toast
+│  ├─ styles/         全局设计变量与基础样式
+│  ├─ types/          API 类型与路由 meta 扩展
+│  ├─ utils/          价格/日期格式化、会话、幂等键、结算草稿
+│  └─ views/          首页、商品、购物车、结算、订单、登录注册、个人中心
+├─ public/favicon.svg
+├─ Dockerfile         构建阶段使用；Nginx 不在该镜像中
+├─ start-dev.cmd      本地 Node 22.10.0 启动包装器
+└─ start-dev.ps1
+```

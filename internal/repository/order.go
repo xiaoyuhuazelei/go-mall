@@ -12,6 +12,26 @@ import (
 	"mall/pkg/database"
 )
 
+// OrderFilter 管理端订单列表的查询条件。
+type OrderFilter struct {
+	UserID  *uint64
+	Status  *int8
+	Keyword string // 订单号 / 收货人 / 手机号
+	Offset  int
+	Limit   int
+}
+
+// OrderStats 订单概览与今日统计。金额单位均为「分」。
+type OrderStats struct {
+	Total            int64
+	Pending          int64
+	Paid             int64
+	Canceled         int64
+	SalesAmount      int64
+	TodayOrderTotal  int64
+	TodaySalesAmount int64
+}
+
 // OrderRepository 订单数据访问。
 type OrderRepository interface {
 	Create(ctx context.Context, order *model.Order) error
@@ -19,6 +39,10 @@ type OrderRepository interface {
 	// GetByID 按主键查询（含明细），供 MQ 消费者等系统侧使用。
 	GetByID(ctx context.Context, id uint64) (*model.Order, error)
 	ListByUser(ctx context.Context, userID uint64, status *int8, offset, limit int) ([]model.Order, int64, error)
+	// ListAll 管理端订单列表，支持按用户、状态和关键字筛选，不加载明细。
+	ListAll(ctx context.Context, filter OrderFilter) ([]model.Order, int64, error)
+	// Stats 订单概览与今日统计，todayStart 为本地时区当日零点。
+	Stats(ctx context.Context, todayStart time.Time) (OrderStats, error)
 	UpdateStatusCAS(ctx context.Context, userID, id uint64, from, to int8) (int64, error)
 	MarkPaid(ctx context.Context, userID, id uint64, paidAt time.Time) (int64, error)
 	// ListExpiredPending 查询创建时间早于 before 的待支付订单（含明细），按 id 升序。
@@ -88,6 +112,56 @@ func (r *orderRepository) ListByUser(ctx context.Context, userID uint64, status 
 		return nil, 0, err
 	}
 	return list, total, nil
+}
+
+func (r *orderRepository) ListAll(ctx context.Context, filter OrderFilter) ([]model.Order, int64, error) {
+	build := func() *gorm.DB {
+		query := database.From(ctx, r.db).Model(&model.Order{})
+		if filter.UserID != nil {
+			query = query.Where("user_id = ?", *filter.UserID)
+		}
+		if filter.Status != nil {
+			query = query.Where("status = ?", *filter.Status)
+		}
+		if filter.Keyword != "" {
+			like := "%" + filter.Keyword + "%"
+			query = query.Where("order_no LIKE ? OR receiver_name LIKE ? OR receiver_phone LIKE ?", like, like, like)
+		}
+		return query
+	}
+
+	var total int64
+	if err := build().Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	var list []model.Order
+	if err := build().
+		Order("id DESC").
+		Offset(filter.Offset).
+		Limit(filter.Limit).
+		Find(&list).Error; err != nil {
+		return nil, 0, err
+	}
+	return list, total, nil
+}
+
+func (r *orderRepository) Stats(ctx context.Context, todayStart time.Time) (OrderStats, error) {
+	var stats OrderStats
+	err := database.From(ctx, r.db).
+		Model(&model.Order{}).
+		Select(`COUNT(*) AS total,
+			COUNT(CASE WHEN status = ? THEN 1 END) AS pending,
+			COUNT(CASE WHEN status = ? THEN 1 END) AS paid,
+			COUNT(CASE WHEN status = ? THEN 1 END) AS canceled,
+			COALESCE(SUM(CASE WHEN status = ? THEN total_amount ELSE 0 END), 0) AS sales_amount,
+			COUNT(CASE WHEN created_at >= ? THEN 1 END) AS today_order_total,
+			COALESCE(SUM(CASE WHEN status = ? AND created_at >= ? THEN total_amount ELSE 0 END), 0) AS today_sales_amount`,
+			model.OrderStatusPending, model.OrderStatusPaid, model.OrderStatusCanceled,
+			model.OrderStatusPaid, todayStart,
+			model.OrderStatusPaid, todayStart).
+		Scan(&stats).Error
+	return stats, err
 }
 
 // UpdateStatusCAS 状态机更新：只有当前状态为 from 时才会改成 to。

@@ -1,0 +1,12 @@
+node_modules
+dist
+.vite
+.env
+.env.*
+!.env.example
+*.log
+.git
+.gitignore
+README.md
+start-dev.cmd
+start-dev.ps1

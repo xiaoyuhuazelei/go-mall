@@ -23,6 +23,15 @@ type OrderListReq struct {
 	Status *int8 `form:"status" binding:"omitempty,oneof=0 1 2"`
 }
 
+// AdminOrderListReq 管理端订单列表查询。
+type AdminOrderListReq struct {
+	Page    int     `form:"page"`
+	Size    int     `form:"size"`
+	Status  *int8   `form:"status" binding:"omitempty,oneof=0 1 2"`
+	Keyword string  `form:"keyword" binding:"max=32"` // 订单号 / 收货人 / 手机号
+	UserID  *uint64 `form:"user_id"`
+}
+
 // OrderItemResp 订单明细。
 type OrderItemResp struct {
 	ProductID   uint64 `json:"product_id"`
@@ -36,6 +45,7 @@ type OrderItemResp struct {
 type OrderResp struct {
 	ID              uint64          `json:"id"`
 	OrderNo         string          `json:"order_no"`
+	UserID          uint64          `json:"user_id"`
 	TotalAmount     string          `json:"total_amount"`
 	Status          int8            `json:"status"`
 	StatusText      string          `json:"status_text"`
@@ -66,6 +76,7 @@ func NewOrderResp(order *model.Order) OrderResp {
 	return OrderResp{
 		ID:              order.ID,
 		OrderNo:         order.OrderNo,
+		UserID:          order.UserID,
 		TotalAmount:     utils.FormatPrice(order.TotalAmount),
 		Status:          order.Status,
 		StatusText:      model.OrderStatusText(order.Status),

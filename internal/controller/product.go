@@ -85,6 +85,25 @@ func (ctl *ProductController) List(c *gin.Context) {
 	response.Page(c, dto.NewProductRespList(list), total, page.Page, page.Size)
 }
 
+// AdminList GET /api/v1/admin/products
+func (ctl *ProductController) AdminList(c *gin.Context) {
+	var req dto.AdminProductListReq
+	if err := c.ShouldBindQuery(&req); err != nil {
+		response.Fail(c, errs.Wrap(err, errs.CodeInvalidParam, "查询参数非法"))
+		return
+	}
+
+	page := dto.PageReq{Page: req.Page, Size: req.Size}
+	page.Normalize()
+
+	list, total, err := ctl.products.AdminList(c.Request.Context(), req)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.Page(c, dto.NewProductRespList(list), total, page.Page, page.Size)
+}
+
 // Update PUT /api/v1/products/:id
 func (ctl *ProductController) Update(c *gin.Context) {
 	var uri dto.IDReq

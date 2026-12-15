@@ -44,6 +44,19 @@ type ProductListReq struct {
 	Order      string `form:"order"`     // asc / desc
 }
 
+// AdminProductListReq 管理端商品列表，与公开列表不同：可以按上下架状态筛选。
+type AdminProductListReq struct {
+	Page       int    `form:"page"`
+	Size       int    `form:"size"`
+	Keyword    string `form:"keyword" binding:"max=32"`
+	CategoryID uint64 `form:"category_id"`
+	MinPrice   string `form:"min_price"`
+	MaxPrice   string `form:"max_price"`
+	Status     *int8  `form:"status" binding:"omitempty,oneof=0 1"`
+	Sort       string `form:"sort"`
+	Order      string `form:"order"`
+}
+
 // ProductResp 商品响应，price 用「元」字符串返回。
 type ProductResp struct {
 	ID           uint64    `json:"id"`

@@ -13,6 +13,15 @@ metrics:
   enabled: true # Prometheus 指标；关闭后 /metrics 不注册，埋点空操作
   path: /metrics
 
+ratelimit:
+  enabled: true
+  login_rate: 5 # 登录：每秒补充 5 个令牌（按 IP）
+  login_burst: 10 # 允许瞬时 10 次连试，再快就 429
+  register_rate: 5 # 注册：每秒补充 5 个令牌（按 IP）
+  register_burst: 20 # 允许瞬时 20 次注册
+  order_rate: 20 # 下单：每秒补充 20 个令牌（按用户）
+  order_burst: 50 # 允许瞬时 50 次，20 并发的压测不会被误杀
+
 log:
   level: debug # debug / info / warn / error
   filename: logs/app.log

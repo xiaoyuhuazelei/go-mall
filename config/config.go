@@ -10,16 +10,31 @@ import (
 
 // Config 汇总应用全部配置，按模块分组，避免业务代码里到处读环境变量。
 type Config struct {
-	App     AppConfig     `mapstructure:"app"`
-	Server  ServerConfig  `mapstructure:"server"`
-	Metrics MetricsConfig `mapstructure:"metrics"`
-	Log     LogConfig     `mapstructure:"log"`
-	MySQL   MySQLConfig   `mapstructure:"mysql"`
-	Redis   RedisConfig   `mapstructure:"redis"`
-	Order   OrderConfig   `mapstructure:"order"`
-	MQ      MQConfig      `mapstructure:"mq"`
-	Stock   StockConfig   `mapstructure:"stock"`
-	JWT     JWTConfig     `mapstructure:"jwt"`
+	App       AppConfig       `mapstructure:"app"`
+	Server    ServerConfig    `mapstructure:"server"`
+	Metrics   MetricsConfig   `mapstructure:"metrics"`
+	RateLimit RateLimitConfig `mapstructure:"ratelimit"`
+	Log       LogConfig       `mapstructure:"log"`
+	MySQL     MySQLConfig     `mapstructure:"mysql"`
+	Redis     RedisConfig     `mapstructure:"redis"`
+	Order     OrderConfig     `mapstructure:"order"`
+	MQ        MQConfig        `mapstructure:"mq"`
+	Stock     StockConfig     `mapstructure:"stock"`
+	JWT       JWTConfig       `mapstructure:"jwt"`
+}
+
+// RateLimitConfig 接口限流：登录/注册按 IP，下单按用户。
+type RateLimitConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// LoginRate / LoginBurst 登录接口令牌桶：每秒补充速率 / 桶容量
+	LoginRate  float64 `mapstructure:"login_rate"`
+	LoginBurst int     `mapstructure:"login_burst"`
+	// RegisterRate / RegisterBurst 注册接口令牌桶（按 IP）
+	RegisterRate  float64 `mapstructure:"register_rate"`
+	RegisterBurst int     `mapstructure:"register_burst"`
+	// OrderRate / OrderBurst 下单接口令牌桶
+	OrderRate  float64 `mapstructure:"order_rate"`
+	OrderBurst int     `mapstructure:"order_burst"`
 }
 
 type AppConfig struct {
@@ -191,6 +206,13 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("server.shutdown_timeout", "10s")
 	v.SetDefault("metrics.enabled", false)
 	v.SetDefault("metrics.path", "/metrics")
+	v.SetDefault("ratelimit.enabled", true)
+	v.SetDefault("ratelimit.login_rate", 5)
+	v.SetDefault("ratelimit.login_burst", 10)
+	v.SetDefault("ratelimit.register_rate", 5)
+	v.SetDefault("ratelimit.register_burst", 20)
+	v.SetDefault("ratelimit.order_rate", 20)
+	v.SetDefault("ratelimit.order_burst", 50)
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.max_size", 100)
 	v.SetDefault("log.max_age", 7)
@@ -255,6 +277,12 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: server.addr 不能为空")
 	case c.Metrics.Enabled && !strings.HasPrefix(c.Metrics.Path, "/"):
 		return fmt.Errorf("config: metrics.path 必须以 / 开头（当前 %q）", c.Metrics.Path)
+	case c.RateLimit.Enabled && (c.RateLimit.LoginRate <= 0 || c.RateLimit.LoginBurst <= 0):
+		return fmt.Errorf("config: ratelimit 启用时 login_rate/login_burst 必须大于 0")
+	case c.RateLimit.Enabled && (c.RateLimit.RegisterRate <= 0 || c.RateLimit.RegisterBurst <= 0):
+		return fmt.Errorf("config: ratelimit 启用时 register_rate/register_burst 必须大于 0")
+	case c.RateLimit.Enabled && (c.RateLimit.OrderRate <= 0 || c.RateLimit.OrderBurst <= 0):
+		return fmt.Errorf("config: ratelimit 启用时 order_rate/order_burst 必须大于 0")
 	case c.MySQL.Host == "" || c.MySQL.User == "" || c.MySQL.Database == "":
 		return fmt.Errorf("config: mysql.host/user/database 不能为空")
 	case c.MySQL.Port <= 0:

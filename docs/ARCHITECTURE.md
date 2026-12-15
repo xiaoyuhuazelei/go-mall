@@ -3,7 +3,7 @@
 > 本文是项目的**长期维护文档**：每新增一个功能模块，同步更新对应章节 + 文末的「变更记录」。
 > 快速上手、命令速查见根目录 [README.md](../README.md)；面试讲法见 [interview.md](interview.md)。
 >
-> 最后更新：2026-12-11
+> 最后更新：2026-12-15
 
 ## 1. 项目概览
 
@@ -18,7 +18,7 @@ RocketMQ 延迟消息兜底，因为后者少一个"权威"、少一套对账。
 
 | 组件 | 版本 | 用途 |
 | --- | --- | --- |
-| Go | 1.22 | 运行时 |
+| Go | 1.26 | 运行时 |
 | Gin | v1.10 | HTTP 框架 |
 | GORM | v1.25 | ORM（`gorm.io/driver/mysql` v1.5.7） |
 | MySQL | 8.0 | 主存储，事务与行锁 |
@@ -29,6 +29,9 @@ RocketMQ 延迟消息兜底，因为后者少一个"权威"、少一套对账。
 | golang-jwt/v5 | v5.2 | JWT（HS256） |
 | bcrypt | x/crypto | 密码哈希 |
 | client_golang | v1.19 | Prometheus 指标（自建 registry，不依赖全局注册表） |
+| 管理后台 | Vue 3.4 / Vite 4 / Element Plus 2.8 | `admin/` 独立前端工程，生产 base 为 `/admin/`，构建产物由独立 Nginx 网关托管 |
+| 用户商城前端 | Vue 3.4 / Vite 4 / Pinia / Vue Router / Axios | `mall-web/` 独立前端工程，生产 base 为 `/mall/`，自绘商城视觉，复用既有 C 端接口 |
+| Nginx | 1.27 | 独立网关容器，统一提供 `/admin/`、`/mall/`、`/api/` 三个路径 |
 
 ## 3. 目录结构与职责
 
@@ -50,11 +53,14 @@ pkg/cache               Redis 客户端、缓存策略、分布式锁、熔断
 pkg/mq                  RocketMQ 生产者/消费者封装、延迟档位映射
 pkg/stock               库存准入闸门：Redis 原子占位、释放、对账同步
 pkg/idem                下单幂等键：Redis 抢占/回填/释放，MySQL 唯一索引兜底
+pkg/ratelimit           接口限流：Redis 令牌桶（登录/注册按 IP、下单按用户）
 pkg/metrics             Prometheus 指标：registry、collector、/metrics handler
 pkg/ctxdata             从 gin.Context 取 user_id 等上下文值
 pkg/utils               JWT、价格转换等工具
-deploy                  docker-compose、初始化 SQL、RocketMQ broker 配置
+deploy                  docker-compose、初始化 SQL、RocketMQ 配置与 Nginx 网关配置
 scripts                 db-init / smoke / load / mq-test / reset（TypeScript + ts-node）
+admin                   Vue 3 + TypeScript + Element Plus 管理后台
+mall-web                Vue 3 + TypeScript + Vite + Pinia 用户商城前端
 ```
 
 ## 4. 分层与依赖规则
@@ -95,9 +101,9 @@ HTTP 请求
 
 | 段位 | 含义 | 示例 |
 | --- | --- | --- |
-| 1xxxx | 通用 | 10000 内部错误、10001 参数错误、10003 未登录、10005 限流 |
+| 1xxxx | 通用 | 10000 内部错误、10001 参数错误、10003 未登录、10004 无权限、10005 限流 |
 | 2xxxx | 用户 / 鉴权 | 20001 用户不存在、20002 用户名已存在、20003 密码错误、20004 token 失效 |
-| 3xxxx | 分类 / 商品 | 30005 商品不存在、30006 价格非法、30007 库存非法 |
+| 3xxxx | 分类 / 商品 | 30005 商品不存在、30006 价格非法、30007 库存非法、30008 分类层级超限 |
 | 4xxxx | 购物车 / 订单 | 40001 购物车项不存在、40003 订单不存在、40004 库存不足、40005 已下架、40006 状态不允许、40007 购物车为空 |
 
 业务码到 HTTP 状态的映射集中在 `errs.HTTPStatus`，例如：
@@ -111,7 +117,7 @@ HTTP 请求
 | 表 | 关键字段 | 索引 / 约束 |
 | --- | --- | --- |
 | `users` | username、password(bcrypt)、email、status | `uk_username`、`uk_email`、`idx_deleted_at` |
-| `categories` | parent_id、name、sort | 软删除；删除前校验子分类与商品 |
+| `categories` | parent_id、name、sort | 软删除；树形（最多 3 级、防环）；删除前校验子分类与商品 |
 | `products` | price(分)、**stock**、**locked_stock**、**sales**、status | `idx_category_id`、`idx_status` |
 | `cart_items` | user_id、product_id、quantity | `uk_user_product`（最左前缀即 user_id） |
 | `orders` | order_no、user_id、total_amount、status、paid_at | `uk_order_no`、`idx_user_status_created`、`idx_status_created` |
@@ -505,6 +511,94 @@ Lua 的关键语义：
 
 验证脚本：`scripts/idem-test.ts`（并发 10 次同 key 只生成 1 单、重放同 id、非法 key 400）。
 
+### 8.8 接口限流（Phase 4）
+
+**要解决的问题**：登录接口会被撞库/暴力尝试；下单接口会被前端连点或脚本刷。限流不是业务规则，
+而是「在进入业务之前把明显异常的流量挡掉」。
+
+**实现**：Redis 令牌桶（Lua 原子执行），`pkg/ratelimit` + `middleware.RateLimit`。
+
+| 接口 | 维度 | 默认参数 |
+| --- | --- | --- |
+| `POST /api/v1/auth/login` | 客户端 IP | `login_rate=5/s`，`login_burst=10` |
+| `POST /api/v1/users` | 客户端 IP | `register_rate=5/s`，`register_burst=20` |
+| `POST /api/v1/orders` | 用户 ID | `order_rate=20/s`，`order_burst=50` |
+
+Lua 脚本一次完成「按时间补充令牌 → 判断 → 扣减 → 回写 TTL」，避免读-改-写竞态：
+
+```lua
+tokens = min(burst, tokens + (now - ts) / 1000 * rate)
+if tokens >= 1 then tokens = tokens - 1; allowed = 1 end
+```
+
+**超限响应**：`429 / 10005 请求过于频繁`，带 `Retry-After: 1` 与 `X-RateLimit-Remaining`。
+
+**fail-open**：Redis 不可用时 WARN 后放行——限流失效最多被刷一阵，不能因为限流把正常用户全拒了。
+这和库存闸门是同一原则，只是方向相反：闸门失守只影响少卖，限流失守只影响抗压。
+
+**为什么按用户而不是按 IP 限下单**：同一办公网/出口 IP 后面可能是很多正常用户，按 IP 会误伤；
+下单一定带 token，用户维度最准。登录没有用户身份可言，只能按 IP。
+
+**参数怎么定**：`burst` 决定瞬时容忍度。压测脚本 20 并发，所以 `order_burst` 必须 ≥ 20，
+否则会看到「限流把压测挡住」的假故障。
+
+指标：`mall_ratelimit_rejected_total{scope="login|order"}`。
+
+### 8.9 分类树（Phase 5）
+
+分类本身就是树（`categories.parent_id`，0 表示顶级），这一轮把它补完整：
+
+| 能力 | 实现 |
+| --- | --- |
+| 创建子分类 | 父分类必须存在；层级不超过 3 级 |
+| 移动分类 | `PUT /categories/:id` 支持 `parent_id`，传 0 移到顶级 |
+| 防环 | 把 A 挂到 B 下前，沿 B 的祖先链往上走，遇到 A 就拒绝 |
+| 层级校验 | 移动后 `新父层级 + 当前子树高度` 不能超过 3 级（不只看被移动节点本身） |
+| 同层级重名 | 改名同时换父级时，按目标位置检查 |
+| 树接口 | `GET /categories/tree` 返回嵌套结构，一次渲染 |
+
+**为什么是 3 级而不是无限**：层级越深，前端渲染、商品筛选、运营维护都越难；3 级能覆盖
+「大类 → 中类 → 小类」，再多基本是设计问题。放宽时改 `maxCategoryDepth` 一个常量。
+
+**建树的两个细节**（`dto.NewCategoryTree`）：
+
+1. 父节点缺失的「孤儿」提升为根，而不是整棵子树消失——脏数据下仍然能看到分类；
+2. 用 `visited` 兜底，万一数据被外部改出环，也不会无限递归把进程拖死。
+
+**为什么用邻接表而不是闭包表**：分类量小、读多写少、层级固定 3 层，邻接表最简单；
+闭包表适合「任意深度的祖先查询」，这里属于过度设计。
+
+`GET /categories` 仍返回扁平列表（字段不变，多了 `parent_id`），不影响已有调用方。
+
+**下游联动**：`GET /products?category_id=` 现在会按树展开，自动包含该分类的所有子孙分类
+（`ProductFilter.CategoryIDs`，SQL 用 `IN`）。分类量小、读多写少，每次全量取分类在内存里展开，
+比递归 CTE 简单；列表缓存 key 里放的是展开后的 id 集合，分类树调整后 key 自动变化，
+不需要额外的缓存失效逻辑。
+
+### 8.10 权限模型（Phase 6）
+
+之前只要登录就能建分类、改商品、翻用户列表，普通买家可以删商品，这是实打实的越权。补上最小可用的 RBAC：
+
+| 角色 | 能做 | 路由 |
+| --- | --- | --- |
+| 游客 | 注册、登录、浏览 | `POST /users`、`POST /auth/login`、商品/分类只读 |
+| 普通用户 | 购物车、订单、个人资料 | `authorized` 组 |
+| 管理员 | 分类/商品写操作、用户列表与详情 | `admin` 组（`Auth` + `RequireAdmin`） |
+
+**角色不放进 JWT，每次请求查库确认**：管理员被降权或禁用后，旧 token 在过期前仍然有效，
+管理接口就会继续放行；查库换「立即生效」是更划算的取舍。管理员接口调用频率低，一次主键查询可以接受。
+
+**管理员从哪里来**：注册接口永远只创建 `role=0`，没有任何自助提权入口；第一个管理员由运维
+执行 SQL 授予（`deploy/sql/007_user_role.sql` 注释里有语句）。测试脚本用 `docker exec` 做同样的事。
+
+**中间件顺序**：`Auth` 解析 token 写 `user_id` → `RequireAdmin` 按 `user_id` 查库确认角色/状态。
+两者分开而不是合成一个，是因为公开读接口只需要 `Auth`（如未来要区分「我的」）。
+
+**注册也限流**：`POST /users` 按 IP 令牌桶（默认 5/s、burst 20；burst 要能容纳 `load.ts` 初始化
+N 个测试账号，脚本内部遇 429 会等待重试）。指标 `mall_ratelimit_rejected_total{scope="register"}`。
+
+**已知边界**：只做了两种角色，没有权限点/租户；超管授予仍是 SQL 操作，未做后台用户管理页。
+
 ## 9. 配置体系
 
 - 单一来源：`config/config.yaml`（gitignored，本地真实配置）；模板 `config.example.yaml`；
@@ -594,28 +688,67 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 
 | 脚本 / 命令 | 覆盖内容 | 耗时 |
 | --- | --- | --- |
-| `go test ./...` | 单元测试（延迟档位映射、缓存退避边界等） | 秒级 |
+| `go test ./...` | 单元测试：幂等键、库存闸门、限流令牌桶（miniredis），分类树/子树展开、价格与延迟档位等纯函数 | 秒级 |
 | `scripts/db-init.ts` | 幂等导入 SQL（可重复执行） | 秒级 |
-| `scripts/smoke.ts` | 69 项端到端断言：鉴权/分页/缓存/购物车/订单 | ~10s |
+| `scripts/smoke.ts` | 73 项端到端断言：鉴权/分页/缓存/购物车/订单 | ~10s |
 | `scripts/mq-test.ts` | 超时取消、幂等、支付不误取消 | ~2.5min |
 | `scripts/load.ts` | 并发下单防超卖（N 并发抢 M 库存） | 秒级 |
+| `scripts/idem-test.ts` | 幂等键：10 并发同 key 只出 1 单、库存只减 1、重放同 id | 秒级 |
+| `scripts/ratelimit-test.ts` | 限流：登录按 IP、下单按用户，burst 之后 429 / 10005、`Retry-After`、`X-RateLimit-Remaining` | ~10s |
 
 ## 13. 部署
 
-`deploy/docker-compose.yml` 包含：MySQL、Redis、RocketMQ namesrv + broker、两个 app 实例（验证跨进程缓存一致性）。
+`deploy/docker-compose.yml` 包含：MySQL、Redis、RocketMQ namesrv + broker、两个 app 实例（验证跨进程缓存一致性）、管理后台与用户商城两个静态资源构建任务（`admin-build`、`mall-build`）和独立 Nginx 网关。
 
 | 服务 | 端口 | 备注 |
 | --- | --- | --- |
-| mysql | 3306 | 首次启动自动执行 `deploy/sql` |
+| mysql | 3306 | 首次启动自动执行 `deploy/sql`（含 `008_admin_seed.sql` 演示管理员） |
 | redis | 6379 | AOF 开启 |
 | namesrv | 9876 | RocketMQ 注册中心 |
 | broker | 10911 / 10909 | `broker.conf` 的 `brokerIP1` 决定客户端连哪个地址 |
 | app1 / app2 | 8080 / 8081 | 共用 MySQL/Redis |
+| admin-build | - | 一次性 Node 20 构建任务：生成 `admin/dist` 并写入 `admin-dist` 卷后退出 |
+| mall-build | - | 一次性 Node 20 构建任务：生成 `mall-web/dist` 并写入 `mall-dist` 卷后退出 |
+| nginx | 8088 | 独立网关：统一提供 `/admin/` 管理后台、`/mall/` 用户商城前端、`/api/` 后端三个路径；`/api/` 默认轮询 `app1` / `app2` |
 
 两个坑（都已在 compose/README 注明）：
 
 1. broker 用 `user: root` 运行——命名卷 `/home/rocketmq/store` 首次创建是 root 属主，默认用户无写权限时退出码 253 且 `docker logs` 为空（真实日志在 `/home/rocketmq/logs/rocketmqlogs/broker.log`）；
 2. 容器内跑 app 时 `brokerIP1` 要改成 `host.docker.internal`；本机 `go run` 保持 `127.0.0.1`。
+
+### 13.1 管理后台
+
+`admin/` 是独立的 Vue 3 + TypeScript + Element Plus 工程，不参与 Go 模块构建；通过 HTTP 调用 C 端既有接口和新增的管理员读取接口。
+
+- 页面：数据概览、商品、分类、订单、用户；
+- 管理员接口：`GET /api/v1/admin/dashboard`、`GET /api/v1/admin/products`、`GET /api/v1/admin/orders`、`GET /api/v1/admin/orders/:id`；用户状态与角色仍走 `PATCH /api/v1/users/:id/status`、`PATCH /api/v1/users/:id/role`；
+- 权限：新增管理接口全部挂在管理员分组，`RequireAdmin` 每次请求查库校验 `role=1` 和用户状态；前端隐藏操作只是体验优化，不是安全边界；
+- 防护：管理员不能禁用自己，也不能取消自己的管理员角色；
+- 开发：Vite 把 `/api` 代理到本地后端，开发服务器保持根路径；生产：管理后台只负责构建静态资源（base 为 `/admin/`），由 Compose 的 `admin-build` 写入 `admin-dist` 卷，独立 `nginx` 网关托管并代理 API（见 13.3）；
+- 会话：JWT 存 `localStorage`，401 自动清理并跳转登录页；路由守卫刷新时重新拉取 profile 校验角色；
+- 演示管理员：`deploy/sql/008_admin_seed.sql` 创建 `admin / Admin@123456`，生产环境请删除或首次登录后改密。
+
+### 13.2 用户商城前端
+
+`mall-web/` 是独立的 Vue 3 + TypeScript + Vite + Pinia + Vue Router + Axios 工程，不参与 Go 模块构建；调用既有 C 端接口，不新增收藏、地址簿、修改个人资料等后端能力。详细说明见 [mall-web/README.md](../mall-web/README.md)。
+
+- 页面：首页、全部商品（分类/搜索/价格/排序/分页）、商品详情、购物车、确认订单、订单列表/详情、登录注册、个人中心；
+- 接口：商品与分类为公开接口；购物车、订单、个人资料需要登录；下单支持 `Idempotency-Key`，网络失败重试时前端复用同一 key；
+- 订单列表接口暂不返回商品明细，因此列表展示订单号、状态、金额与收货信息；商品明细在 `GET /orders/:id` 的详情页展示；
+- 视觉：奶油底色 + 朱红/琥珀点缀、衬线标题、自绘商品封面占位图、移动优先底部导航；不使用 Element Plus，避免与管理后台共用外观；
+- 开发：Vite 端口 `5174`，开发服务器使用根路径，`/api` 代理到 `127.0.0.1:8080`；本地 `start-dev` 脚本只让当前进程使用 nvm 的 Node 22.10.0；
+- 生产：`mall-build` 使用 Node 20 构建 `mall-web/dist`（base=`/mall/`）写入 `mall-dist` 卷后退出，独立 `nginx` 只读挂载到 `/usr/share/nginx/html/mall`；
+- 会话：JWT 存 `localStorage`，401 清理会话并带着当前地址回到登录页；收货信息只在 `sessionStorage` 做结算草稿。
+
+### 13.3 Nginx 网关
+
+Nginx 不再打进 `admin` 或 `mall-web` 镜像，而是作为独立的 `nginx:1.27-alpine` 容器运行，配置在 `deploy/nginx/nginx.conf`。
+
+- 静态资源：`admin-build` 与 `mall-build` 分别使用 Node 20 构建 `admin/dist`（base=`/admin/`）、`mall-web/dist`（base=`/mall/`）并写入 `admin-dist`、`mall-dist` 命名卷后退出，`nginx` 只读挂载到 `/usr/share/nginx/html/admin` 与 `/usr/share/nginx/html/mall`；
+- 三路径：`/admin/` 托管管理后台，`/mall/` 托管用户商城前端，`/api/` 通过 upstream `mall_api` 默认轮询 `app1:8080` / `app2:8080`；根路径 `/` 302 到 `/mall/`；
+- 配置：`deploy/nginx/nginx.conf` 挂载到 `/etc/nginx/conf.d/default.conf`，替换后执行 `nginx -t` + `nginx -s reload` 即可生效；
+- 生产：建议只暴露网关端口，移除 app 实例的宿主机端口映射或限制来源；网关只透传 CORS，后端当前 CORS 仍为开发期放开全部来源；
+- 外部 API 基址：`http://<gateway-host>:8088/api/v1`。
 
 ## 14. 已知边界与路线图
 
@@ -626,8 +759,10 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 | 幂等 | 订单 CAS + `Idempotency-Key`（Redis 抢占 + 唯一索引兜底） | 可推广到支付/取消等写接口 |
 | 用户通知 | 超时取消不发通知 | 后续可加站内信/MQ 事件 |
 | 监控 | Prometheus 指标已接入（HTTP/缓存/订单/闸门/对账/MQ） | 可加告警规则与 Grafana 面板 |
-| 分类 | 单层 | 可做树形（递归 CTE） |
+| 分类 | 树形（邻接表 + 3 级上限 + 防环），商品支持按父分类筛选（含子分类） | 已落地（2026-12-15）；可按需支持多级分类导航 |
 | 支付 | 模拟支付 | 真实场景需对接支付回调 + 对账 |
+| 用户商城 | 已覆盖浏览/搜索/购物车/结算/订单/账号；收藏、地址簿、个人资料编辑未实现，复用既有接口 | 如需收藏/地址簿，先补后端接口与表 |
+| 权限 | 用户 / 管理员两级，管理接口实时查库校验，注册只产生普通用户 | 已落地（2026-12-15）；管理后台已覆盖商品/分类/订单/用户，可继续扩展细粒度权限点 |
 
 ## 15. 变更记录
 
@@ -644,6 +779,17 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 | 2026-12-14 | 日志 | RocketMQ SDK 日志默认 warn（屏蔽心跳类 info）；2xx 访问日志、单条超时取消降到 debug |
 | 2026-12-14 | 订单 | 新增 `Idempotency-Key` 下单幂等：Redis 抢占 + `uk_user_idem` 唯一索引兜底，重复请求返回同一订单 |
 | 2026-12-14 | 工程化 | miniredis 单元测试（幂等键 6 例、库存闸门 4 例）、GitHub Actions CI、MIT License |
+| 2026-12-14 | 安全 | 登录/下单接口限流：Redis 令牌桶，`429` + `Retry-After`，Redis 不可用 fail-open |
+| 2026-12-15 | 分类 | 分类树：移动父级、防环、3 级上限、同层级重名校验，新增 `GET /categories/tree` |
+| 2026-12-15 | 商品 | 按父分类筛选商品自动包含子分类（`category_id IN (...)`），缓存 key 随展开结果变化 |
+| 2026-12-15 | 安全 | 权限收口：用户加 `role`（0 用户/1 管理员），`RequireAdmin` 实时查库校验；分类/商品写接口与用户列表移入管理员组；注册接口按 IP 限流 |
+| 2026-12-15 | 管理后台 | 新增 `admin/` Vue 3 后台与管理员接口：仪表盘、商品/订单全量查询、用户状态/角色管理；新增 `008_admin_seed.sql` 演示管理员 |
+| 2026-12-15 | 部署 | Compose 增加 `admin` 服务与 nginx 反向代理；Dockerfile 的 Go 版本同步为 `1.26` |
+| 2026-12-15 | 部署 | 将 Nginx 从 admin 容器拆为独立网关；admin 只做静态资源构建（admin-build + admin-dist 卷），管理后台与用户商城客户端共用 `/api/` 入口 |
+| 2026-12-15 | 部署 | Nginx 网关统一三路径：`/admin/` 管理后台、`/mall/` 用户商城前端（后续由 `mall-web` 替换）、`/api/` 后端；管理后台生产构建 base 调整为 `/admin/` |
+| 2026-12-15 | 部署 | `/api/` 改为 upstream `mall_api`，默认轮询 `app1` / `app2`；Nginx 依赖两个后端实例已启动 |
+| 2026-12-15 | 用户商城 | 新增 `mall-web/`：首页、分类搜索、商品详情、购物车、结算下单、订单、登录注册与个人中心；自定义奶油/朱红商城视觉，复用既有 C 端接口 |
+| 2026-12-15 | 部署 | 新增一次性 `mall-build`（Node 20，base=`/mall/`）与 `mall-dist` 卷；Nginx 同时等待 `admin-build`、`mall-build`，移除 `/mall/` 占位挂载 |
 
 ## 16. 新增功能时的更新清单
 

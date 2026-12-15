@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS `users` (
   `nickname`   VARCHAR(32)     NOT NULL DEFAULT ''     COMMENT '昵称',
   `email`      VARCHAR(64)              DEFAULT NULL   COMMENT '邮箱',
   `status`     TINYINT         NOT NULL DEFAULT 1      COMMENT '1 正常 0 禁用',
+  `role`       TINYINT         NOT NULL DEFAULT 0      COMMENT '0 普通用户 1 管理员',
   `created_at` DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   `deleted_at` DATETIME                 DEFAULT NULL   COMMENT '软删除时间',

@@ -22,6 +22,7 @@
 import * as http from "http";
 import * as https from "https";
 import { URL } from "url";
+import { execFileSync } from "child_process";
 
 interface ApiResult {
   status: number;
@@ -44,6 +45,29 @@ const BASE_URL = argValue("base-url", "http://127.0.0.1:8080").replace(/\/+$/, "
 const CONCURRENCY = Number(argValue("concurrency", "10"));
 const STOCK = Number(argValue("stock", "5"));
 const PASSWORD = argValue("password", "123456");
+const MYSQL_CONTAINER = argValue("mysql-container", "mall-mysql");
+const MYSQL_USER = argValue("mysql-user", "root");
+const MYSQL_PASSWORD = argValue("mysql-password", "123456");
+const MYSQL_DB = argValue("mysql-db", "mall");
+
+// 建分类/商品需要管理员角色：压测脚本直接改库授予（生产由运维 Grant）。
+function grantAdmin(target: string): void {
+  const sql = `UPDATE users SET role = 1 WHERE username = '${target}'`;
+  try {
+    execFileSync(
+      "docker",
+      ["exec", MYSQL_CONTAINER, "mysql", `-u${MYSQL_USER}`, `-p${MYSQL_PASSWORD}`, MYSQL_DB, "-e", sql],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+  } catch (error: any) {
+    const stderr = error && error.stderr ? String(error.stderr) : String(error);
+    throw new Error(`授予管理员失败（docker exec ${MYSQL_CONTAINER} mysql ...）: ${stderr.trim()}`);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 const useColor = Boolean(process.stdout.isTTY);
 const paint = (code: number, text: string): string => (useColor ? `\x1b[${code}m${text}\x1b[0m` : text);
@@ -123,11 +147,19 @@ function api(
 }
 
 async function registerAndLogin(username: string): Promise<string> {
-  const register = await api("POST", "/api/v1/users", {
-    body: { username, password: PASSWORD, nickname: "LOAD" },
-  });
-  if (register.status !== 200 && !(register.body && register.body.code === 20002)) {
-    throw new Error(`注册失败 ${username}: ${register.raw}`);
+  let register: ApiResult | undefined;
+  // 注册按 IP 限流：压测要连续初始化 N 个账号，遇到 429 等令牌补充后重试
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    register = await api("POST", "/api/v1/users", {
+      body: { username, password: PASSWORD, nickname: "LOAD" },
+    });
+    if (register.status !== 429) {
+      break;
+    }
+    await sleep(200);
+  }
+  if (!register || (register.status !== 200 && !(register.body && register.body.code === 20002))) {
+    throw new Error(`注册失败 ${username}: ${register ? register.raw : "无响应"}`);
   }
 
   const login = await api("POST", "/api/v1/auth/login", {
@@ -165,7 +197,9 @@ async function main(): Promise<void> {
 
   // 卖家：建分类与商品
   console.log(gray("\n准备数据：卖家账号 → 分类 → 商品 → 上架"));
-  const sellerToken = await registerAndLogin(`load${stamp}s`);
+  const sellerUsername = `load${stamp}s`;
+  const sellerToken = await registerAndLogin(sellerUsername);
+  grantAdmin(sellerUsername);
 
   const category = await api("POST", "/api/v1/categories", {
     token: sellerToken,

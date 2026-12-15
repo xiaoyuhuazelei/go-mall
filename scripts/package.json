@@ -8,6 +8,7 @@
     "load": "ts-node --transpile-only load.ts",
     "mq-test": "ts-node --transpile-only mq-test.ts",
     "idem-test": "ts-node --transpile-only idem-test.ts",
+    "ratelimit-test": "ts-node --transpile-only ratelimit-test.ts",
     "reset": "ts-node --transpile-only reset.ts",
     "typecheck": "tsc --noEmit"
   },

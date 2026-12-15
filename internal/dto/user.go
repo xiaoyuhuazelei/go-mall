@@ -44,6 +44,25 @@ type CreateUserReq struct {
 	Email    string `json:"email" binding:"omitempty,email"`
 }
 
+// UserListReq 管理端用户列表查询条件。
+type UserListReq struct {
+	Page    int    `form:"page"`
+	Size    int    `form:"size"`
+	Keyword string `form:"keyword" binding:"max=32"`
+	Status  *int8  `form:"status" binding:"omitempty,oneof=0 1"`
+	Role    *int8  `form:"role" binding:"omitempty,oneof=0 1"`
+}
+
+// UpdateUserStatusReq 启用 / 禁用用户。
+type UpdateUserStatusReq struct {
+	Status int8 `json:"status" binding:"oneof=0 1"`
+}
+
+// UpdateUserRoleReq 授予 / 撤销管理员角色。
+type UpdateUserRoleReq struct {
+	Role int8 `json:"role" binding:"oneof=0 1"`
+}
+
 // GetUserReq 路径参数。
 type GetUserReq struct {
 	ID uint64 `uri:"id" binding:"required,gt=0"`
@@ -56,6 +75,7 @@ type UserResp struct {
 	Nickname  string    `json:"nickname"`
 	Email     string    `json:"email,omitempty"`
 	Status    int8      `json:"status"`
+	Role      int8      `json:"role"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -74,6 +94,7 @@ func NewUserResp(u *model.User) UserResp {
 		Nickname:  u.Nickname,
 		Email:     email,
 		Status:    u.Status,
+		Role:      u.Role,
 		CreatedAt: u.CreatedAt,
 	}
 }

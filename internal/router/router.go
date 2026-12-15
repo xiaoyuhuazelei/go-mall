@@ -5,7 +5,10 @@ import (
 
 	"mall/internal/controller"
 	"mall/internal/middleware"
+	"mall/internal/repository"
+	"mall/pkg/ctxdata"
 	"mall/pkg/metrics"
+	"mall/pkg/ratelimit"
 	"mall/pkg/response"
 	"mall/pkg/utils"
 )
@@ -18,12 +21,28 @@ type Handlers struct {
 	Products   *controller.ProductController
 	Cart       *controller.CartController
 	Orders     *controller.OrderController
+	Dashboard  *controller.DashboardController
 }
 
 // Options 路由的旁路依赖，避免 New 的参数列表继续膨胀。
 type Options struct {
 	Metrics     *metrics.Metrics
 	MetricsPath string
+	// Users 管理员中间件按 user_id 查库确认角色
+	Users repository.UserRepository
+	// 限流：nil 或规则未配置时对应接口不限流
+	Limiter       *ratelimit.Limiter
+	LoginLimit    ratelimit.Rule
+	RegisterLimit ratelimit.Rule
+	OrderLimit    ratelimit.Rule
+}
+
+// orderLimitKey 已登录按用户限流；取不到用户（理论上不会发生）退回按 IP。
+func orderLimitKey(c *gin.Context) string {
+	if userID, ok := ctxdata.UserID(c); ok {
+		return ratelimit.KeyUser("order", userID)
+	}
+	return ratelimit.KeyIP("order", c.ClientIP())
 }
 
 // New 注册中间件与路由，顺序：RequestID → AccessLog → Recovery → Metrics → CORS。
@@ -54,19 +73,36 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 		// ===== 公开接口 =====
 		auth := v1.Group("/auth")
 		{
-			auth.POST("/login", h.Auth.Login)
+			// 登录按 IP 限流：挡住撞库/暴力尝试
+			auth.POST("/login", middleware.RateLimit(middleware.RateLimitOptions{
+				Limiter: opts.Limiter,
+				Rule:    opts.LoginLimit,
+				Scope:   "login",
+				Key: func(c *gin.Context) string {
+					return ratelimit.KeyIP("login", c.ClientIP())
+				},
+				Metrics: opts.Metrics,
+			}), h.Auth.Login)
 		}
 
 		users := v1.Group("/users")
 		{
-			users.POST("", h.Users.Create)
-			users.GET("", h.Users.List)
-			users.GET("/:id", h.Users.Get)
+			// 注册按 IP 限流：挡住批量注册/撞库
+			users.POST("", middleware.RateLimit(middleware.RateLimitOptions{
+				Limiter: opts.Limiter,
+				Rule:    opts.RegisterLimit,
+				Scope:   "register",
+				Key: func(c *gin.Context) string {
+					return ratelimit.KeyIP("register", c.ClientIP())
+				},
+				Metrics: opts.Metrics,
+			}), h.Users.Create)
 		}
 
 		categories := v1.Group("/categories")
 		{
 			categories.GET("", h.Categories.List)
+			categories.GET("/tree", h.Categories.Tree)
 		}
 
 		products := v1.Group("/products")
@@ -80,26 +116,49 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 		{
 			authorized.GET("/profile", h.Auth.Me)
 
-			authorized.POST("/categories", h.Categories.Create)
-			authorized.PUT("/categories/:id", h.Categories.Update)
-			authorized.DELETE("/categories/:id", h.Categories.Delete)
-
-			authorized.POST("/products", h.Products.Create)
-			authorized.PUT("/products/:id", h.Products.Update)
-			authorized.PATCH("/products/:id/status", h.Products.UpdateStatus)
-			authorized.DELETE("/products/:id", h.Products.Delete)
-
 			authorized.POST("/cart/items", h.Cart.Add)
 			authorized.GET("/cart", h.Cart.List)
 			authorized.PUT("/cart/items/:id", h.Cart.UpdateQuantity)
 			authorized.DELETE("/cart/items/:id", h.Cart.Remove)
 			authorized.DELETE("/cart", h.Cart.Clear)
 
-			authorized.POST("/orders", h.Orders.Create)
+			// 下单按用户限流：防连点，同时不误伤正常的并发用户
+			authorized.POST("/orders", middleware.RateLimit(middleware.RateLimitOptions{
+				Limiter: opts.Limiter,
+				Rule:    opts.OrderLimit,
+				Scope:   "order",
+				Key:     orderLimitKey,
+				Metrics: opts.Metrics,
+			}), h.Orders.Create)
 			authorized.GET("/orders", h.Orders.List)
 			authorized.GET("/orders/:id", h.Orders.Get)
 			authorized.POST("/orders/:id/cancel", h.Orders.Cancel)
 			authorized.POST("/orders/:id/pay", h.Orders.Pay)
+		}
+
+		// ===== 管理员接口 =====
+		// 角色不放进 JWT，每条请求查库确认：降权/禁用立即生效。
+		admin := v1.Group("", middleware.Auth(tokens), middleware.RequireAdmin(opts.Users))
+		{
+			// 概览与只读查询
+			admin.GET("/admin/dashboard", h.Dashboard.Overview)
+			admin.GET("/admin/products", h.Products.AdminList)
+			admin.GET("/admin/orders", h.Orders.AdminList)
+			admin.GET("/admin/orders/:id", h.Orders.AdminGet)
+
+			admin.GET("/users", h.Users.List)
+			admin.GET("/users/:id", h.Users.Get)
+			admin.PATCH("/users/:id/status", h.Users.UpdateStatus)
+			admin.PATCH("/users/:id/role", h.Users.UpdateRole)
+
+			admin.POST("/categories", h.Categories.Create)
+			admin.PUT("/categories/:id", h.Categories.Update)
+			admin.DELETE("/categories/:id", h.Categories.Delete)
+
+			admin.POST("/products", h.Products.Create)
+			admin.PUT("/products/:id", h.Products.Update)
+			admin.PATCH("/products/:id/status", h.Products.UpdateStatus)
+			admin.DELETE("/products/:id", h.Products.Delete)
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	mrand "math/rand"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -338,16 +339,23 @@ func (s *ProductService) List(ctx context.Context, req dto.ProductListReq) ([]mo
 		return nil, 0, CacheMiss, errs.New(errs.CodeInvalidParam, "最低价不能大于最高价")
 	}
 
+	// 按父分类筛选时把子孙分类一起查出来：运营视角「点大类看全部商品」
+	categoryIDs, err := s.descendantCategoryIDs(ctx, req.CategoryID)
+	if err != nil {
+		return nil, 0, CacheMiss, err
+	}
+
 	onShelf := model.ProductStatusOnShelf
 	filter := repository.ProductFilter{
-		Offset:     page.Offset(),
-		Limit:      page.Size,
-		Keyword:    strings.TrimSpace(req.Keyword),
-		CategoryID: req.CategoryID,
-		MinPrice:   minPrice,
-		MaxPrice:   maxPrice,
-		Status:     &onShelf,
-		OrderBy:    orderBy(req.Sort, req.Order),
+		Offset:      page.Offset(),
+		Limit:       page.Size,
+		Keyword:     strings.TrimSpace(req.Keyword),
+		CategoryID:  req.CategoryID,
+		CategoryIDs: categoryIDs,
+		MinPrice:    minPrice,
+		MaxPrice:    maxPrice,
+		Status:      &onShelf,
+		OrderBy:     orderBy(req.Sort, req.Order),
 	}
 
 	// 唯一会查库的路径
@@ -403,6 +411,89 @@ func (s *ProductService) List(ctx context.Context, req dto.ProductListReq) ([]mo
 	return payload.Items, payload.Total, CacheMiss, nil
 }
 
+// AdminList 管理端商品列表：直接查库，不读商品列表缓存，保证上下架与库存立即可见。
+// 状态为空时同时返回上架与下架商品，这是公开列表做不到的。
+func (s *ProductService) AdminList(ctx context.Context, req dto.AdminProductListReq) ([]model.Product, int64, error) {
+	page := dto.PageReq{Page: req.Page, Size: req.Size}
+	page.Normalize()
+
+	minPrice, err := optionalPrice(req.MinPrice)
+	if err != nil {
+		return nil, 0, err
+	}
+	maxPrice, err := optionalPrice(req.MaxPrice)
+	if err != nil {
+		return nil, 0, err
+	}
+	if minPrice != nil && maxPrice != nil && *minPrice > *maxPrice {
+		return nil, 0, errs.New(errs.CodeInvalidParam, "最低价不能大于最高价")
+	}
+
+	categoryIDs, err := s.descendantCategoryIDs(ctx, req.CategoryID)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	filter := repository.ProductFilter{
+		Offset:      page.Offset(),
+		Limit:       page.Size,
+		Keyword:     strings.TrimSpace(req.Keyword),
+		CategoryID:  req.CategoryID,
+		CategoryIDs: categoryIDs,
+		MinPrice:    minPrice,
+		MaxPrice:    maxPrice,
+		Status:      req.Status,
+		OrderBy:     orderBy(req.Sort, req.Order),
+	}
+
+	list, total, err := s.products.List(ctx, filter)
+	if err != nil {
+		return nil, 0, errs.Wrap(err, errs.CodeInternal, "查询商品列表失败")
+	}
+	return list, total, nil
+}
+
+// descendantCategoryIDs 返回 rootID 及其全部子孙分类 id；rootID=0 表示不按分类筛选。
+//
+// 分类量小（几十条）且读多写少，直接全量取出来在内存里展开比递归 CTE 更简单，
+// 也不用担心 MySQL 版本/递归深度。结果按 id 排序，保证缓存的 key 稳定。
+func (s *ProductService) descendantCategoryIDs(ctx context.Context, rootID uint64) ([]uint64, error) {
+	if rootID == 0 {
+		return nil, nil
+	}
+	all, err := s.categories.List(ctx)
+	if err != nil {
+		return nil, errs.Wrap(err, errs.CodeInternal, "查询分类列表失败")
+	}
+	return expandCategoryIDs(all, rootID), nil
+}
+
+// expandCategoryIDs 从全量分类里展开 rootID 的整棵子树（含自身），按 id 升序。
+// 单独拆出来是为了能脱离数据库做单测。
+func expandCategoryIDs(all []model.Category, rootID uint64) []uint64 {
+	children := make(map[uint64][]uint64, len(all))
+	for i := range all {
+		children[all[i].ParentID] = append(children[all[i].ParentID], all[i].ID)
+	}
+
+	ids := make([]uint64, 0, 8)
+	seen := make(map[uint64]bool, 8)
+	queue := []uint64{rootID}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		if seen[current] {
+			continue
+		}
+		seen[current] = true
+		ids = append(ids, current)
+		queue = append(queue, children[current]...)
+	}
+
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
 // listKey 列表缓存 key：当前版本号 + 查询条件哈希。
 // 用规范化后的 page/filter 拼条件，保证 page=0 和 page=1 命中同一个 key。
 func (s *ProductService) listKey(ctx context.Context, page dto.PageReq, filter repository.ProductFilter) (string, error) {
@@ -414,7 +505,7 @@ func (s *ProductService) listKey(ctx context.Context, page dto.PageReq, filter r
 	params := strings.Join([]string{
 		strconv.Itoa(page.Page),
 		strconv.Itoa(page.Size),
-		strconv.FormatUint(filter.CategoryID, 10),
+		categoryKeyParam(filter),
 		filter.Keyword,
 		optionalInt64String(filter.MinPrice),
 		optionalInt64String(filter.MaxPrice),
@@ -422,6 +513,19 @@ func (s *ProductService) listKey(ctx context.Context, page dto.PageReq, filter r
 	}, "|")
 
 	return s.cache.ProductListKey(version, params), nil
+}
+
+// categoryKeyParam 缓存 key 里的分类维度：父分类展开后 id 集合变了（比如分类树调整），
+// key 也跟着变，旧缓存自动不可达，不需要额外失效逻辑。
+func categoryKeyParam(filter repository.ProductFilter) string {
+	if len(filter.CategoryIDs) == 0 {
+		return strconv.FormatUint(filter.CategoryID, 10)
+	}
+	parts := make([]string, 0, len(filter.CategoryIDs))
+	for _, id := range filter.CategoryIDs {
+		parts = append(parts, strconv.FormatUint(id, 10))
+	}
+	return strings.Join(parts, ",")
 }
 
 func optionalInt64String(v *int64) string {

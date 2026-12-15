@@ -36,8 +36,9 @@ type Metrics struct {
 	reconcileRun   prometheus.Histogram
 	reconcileLast  prometheus.Gauge
 
-	mqMessages *prometheus.CounterVec
-	mqConsume  prometheus.Histogram
+	mqMessages  *prometheus.CounterVec
+	mqConsume   prometheus.Histogram
+	rateLimited *prometheus.CounterVec
 }
 
 // New 构造指标集合；enabled=false 返回 nil，调用方按「未启用」处理。
@@ -122,6 +123,11 @@ func New(enabled bool) *Metrics {
 			Help:      "超时消息处理耗时",
 			Buckets:   []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 2, 5},
 		}),
+		rateLimited: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "mall",
+			Name:      "ratelimit_rejected_total",
+			Help:      "被限流拒绝的请求数",
+		}, []string{"scope"}),
 	}
 
 	reg.MustRegister(
@@ -131,6 +137,7 @@ func New(enabled bool) *Metrics {
 		m.gateDecisions, m.gateErrors,
 		m.reconcileFixed, m.reconcileRun, m.reconcileLast,
 		m.mqMessages, m.mqConsume,
+		m.rateLimited,
 		// 进程与运行时指标：排查 goroutine 泄漏、内存、GC 用
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
@@ -247,4 +254,12 @@ func (m *Metrics) MQConsume(seconds float64) {
 		return
 	}
 	m.mqConsume.Observe(seconds)
+}
+
+// RateLimited 记录一次限流拒绝：scope=login/order。
+func (m *Metrics) RateLimited(scope string) {
+	if m == nil {
+		return
+	}
+	m.rateLimited.WithLabelValues(scope).Inc()
 }

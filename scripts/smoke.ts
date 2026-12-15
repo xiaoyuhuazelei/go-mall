@@ -13,6 +13,11 @@
  *   --base-url http://127.0.0.1:8080   服务地址
  *   --password 123456                  测试账号密码
  *   --keep-data                        跑完保留测试数据，不做清理
+ *   --mysql-container mall-mysql       授予管理员用的 MySQL 容器（docker exec）
+ *   --mysql-user root / --mysql-password 123456 / --mysql-db mall
+ *
+ * 说明：管理接口需要管理员角色，脚本注册测试账号后会用 docker exec 改库授予 role=1；
+ *      生产环境由运维执行同样的 UPDATE，应用不提供任何自助提权接口。
  *
  * 说明：Node 14 没有全局 fetch，这里用 http/https 模块手写请求，零运行时依赖。
  */
@@ -20,6 +25,7 @@
 import * as http from "http";
 import * as https from "https";
 import { URL } from "url";
+import { execFileSync } from "child_process";
 
 interface ApiResult {
   status: number;
@@ -42,6 +48,26 @@ function argValue(name: string, fallback: string): string {
 const BASE_URL = argValue("base-url", "http://127.0.0.1:8080").replace(/\/+$/, "");
 const PASSWORD = argValue("password", "123456");
 const KEEP_DATA = argv.includes("--keep-data");
+const MYSQL_CONTAINER = argValue("mysql-container", "mall-mysql");
+const MYSQL_USER = argValue("mysql-user", "root");
+const MYSQL_PASSWORD = argValue("mysql-password", "123456");
+const MYSQL_DB = argValue("mysql-db", "mall");
+
+// 测试账号需要管理员权限：直接改库授予（生产环境由运维执行同样的 UPDATE）。
+// 不给注册接口留提权入口，否则任何人都能把自己变成管理员。
+function grantAdmin(target: string): void {
+  const sql = `UPDATE users SET role = 1 WHERE username = '${target}'`;
+  try {
+    execFileSync(
+      "docker",
+      ["exec", MYSQL_CONTAINER, "mysql", `-u${MYSQL_USER}`, `-p${MYSQL_PASSWORD}`, MYSQL_DB, "-e", sql],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+  } catch (error: any) {
+    const stderr = error && error.stderr ? String(error.stderr) : String(error);
+    throw new Error(`授予管理员失败（docker exec ${MYSQL_CONTAINER} mysql ...）: ${stderr.trim()}`);
+  }
+}
 
 const useColor = Boolean(process.stdout.isTTY);
 const paint = (code: number, text: string): string => (useColor ? `\x1b[${code}m${text}\x1b[0m` : text);
@@ -199,7 +225,8 @@ async function main(): Promise<void> {
     checkCode(register, 200, 0, "注册成功");
   }
 
-  step("2. 登录");
+  step("2. 授予管理员并登录");
+  grantAdmin(username);
   const login = await api("POST", "/api/v1/auth/login", {
     body: { username, password: PASSWORD },
   });
@@ -210,6 +237,10 @@ async function main(): Promise<void> {
   check(
     Boolean(loginData && loginData.user) && loginData.user.password === undefined,
     "登录响应不含 password 字段",
+  );
+  check(
+    Boolean(loginData && loginData.user) && loginData.user.role === 1,
+    "管理员登录响应 role=1",
   );
 
   // ------------------------------------------------------------ 3. 鉴权
@@ -229,6 +260,27 @@ async function main(): Promise<void> {
     body: { name: `NOAUTH-${stamp}` },
   });
   checkCode(unauthorizedWrite, 401, 10003, "未登录写接口返回 401");
+
+  // 普通用户不能碰管理接口：注册接口永远只产生 role=0
+  const normalUsername = `smokeu${stamp}`;
+  const normalRegister = await api("POST", "/api/v1/users", {
+    body: { username: normalUsername, password: PASSWORD, nickname: "SMOKE-NORMAL" },
+  });
+  if (!(normalRegister.body && normalRegister.body.code === 20002)) {
+    checkCode(normalRegister, 200, 0, "注册普通用户");
+  }
+  const normalLogin = await api("POST", "/api/v1/auth/login", {
+    body: { username: normalUsername, password: PASSWORD },
+  });
+  const normalLoginData = dataOf(normalLogin);
+  const normalToken = normalLoginData ? normalLoginData.token : undefined;
+  const normalWrite = await api("POST", "/api/v1/categories", {
+    token: normalToken,
+    body: { name: `FORBID-${stamp}` },
+  });
+  checkCode(normalWrite, 403, 10004, "普通用户写分类返回 403");
+  const normalList = await api("GET", "/api/v1/users", { token: normalToken });
+  checkCode(normalList, 403, 10004, "普通用户查用户列表返回 403");
 
   // ------------------------------------------------------------ 4. 分类
   step("4. 分类");

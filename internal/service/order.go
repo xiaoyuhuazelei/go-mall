@@ -365,6 +365,36 @@ func (s *OrderService) List(ctx context.Context, userID uint64, req dto.OrderLis
 	return list, total, nil
 }
 
+// AdminList 管理端订单列表，可按订单号/收货人/手机号、状态、用户筛选。
+func (s *OrderService) AdminList(ctx context.Context, req dto.AdminOrderListReq) ([]model.Order, int64, error) {
+	page := dto.PageReq{Page: req.Page, Size: req.Size}
+	page.Normalize()
+
+	list, total, err := s.orders.ListAll(ctx, repository.OrderFilter{
+		UserID:  req.UserID,
+		Status:  req.Status,
+		Keyword: req.Keyword,
+		Offset:  page.Offset(),
+		Limit:   page.Size,
+	})
+	if err != nil {
+		return nil, 0, errs.Wrap(err, errs.CodeInternal, "查询订单失败")
+	}
+	return list, total, nil
+}
+
+// AdminGet 管理端查看任意订单详情（含明细快照）。
+func (s *OrderService) AdminGet(ctx context.Context, id uint64) (*model.Order, error) {
+	order, err := s.orders.GetByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errs.New(errs.CodeOrderNotFound, "")
+		}
+		return nil, errs.Wrap(err, errs.CodeInternal, "查询订单失败")
+	}
+	return order, nil
+}
+
 // Get 订单详情，只能看自己的订单。
 func (s *OrderService) Get(ctx context.Context, userID, id uint64) (*model.Order, error) {
 	order, err := s.orders.GetByUserAndID(ctx, userID, id)
