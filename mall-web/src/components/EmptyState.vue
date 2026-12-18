@@ -5,7 +5,7 @@
  */
 import AppIcon from './AppIcon.vue'
 
-type EmptyIcon = 'bag' | 'package' | 'search' | 'user' | 'check' | 'coupon'
+type EmptyIcon = 'bag' | 'package' | 'search' | 'user' | 'check' | 'coupon' | 'heart'
 
 withDefaults(
   defineProps<{

@@ -110,10 +110,10 @@ export const useCartStore = defineStore('cart', () => {
     return task
   }
 
-  /** 加入购物车；购物车尚未加载时先拉全量，避免本地只出现新增商品。 */
-  async function add(productId: number, quantity: number): Promise<CartItem> {
+  /** 加入购物车；按 SKU 维度累加，购物车尚未加载时先拉全量。 */
+  async function add(skuId: number, quantity: number): Promise<CartItem> {
     const currentGeneration = generation
-    const item = await cartApi.add(productId, quantity)
+    const item = await cartApi.add(skuId, quantity)
     if (currentGeneration !== generation || !getStoredToken()) return item
 
     if (loaded.value) {
@@ -137,7 +137,7 @@ export const useCartStore = defineStore('cart', () => {
     if (!item) return
     item.quantity = quantity
     item.amount = (parsePrice(item.price) * quantity).toFixed(2)
-    item.available = item.status === 1 && item.stock >= quantity
+    item.available = item.status === 1 && item.sku_status === 1 && item.stock >= quantity
     if (!item.available) {
       selectedIds.value = selectedIds.value.filter((selectedId) => selectedId !== id)
     }

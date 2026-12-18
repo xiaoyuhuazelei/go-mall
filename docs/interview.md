@@ -7,8 +7,8 @@
 
 ## 一句话介绍
 
-> 一个用 Go + Gin + GORM 实现的商城后端，覆盖 用户/鉴权 → 分类 → 商品 → 购物车 → 地址簿/优惠券/下单 → 支付/发货/确认收货/取消 的主链路，
-> 强调分层边界、事务一致性和库存并发安全，并配有 81 项端到端断言、52 项优惠券断言、17 项支付回调断言、24 项地址断言和并发压测脚本。
+> 一个用 Go + Gin + GORM 实现的商城后端，覆盖 用户/鉴权 → 分类 → 商品（多规格 SKU） → 购物车 → 地址簿/优惠券/下单 → 支付/发货/确认收货/取消 的主链路，
+> 强调分层边界、事务一致性和库存并发安全，配有 Prometheus/Grafana 监控看板，以及冒烟、多规格 SKU、优惠券、支付回调、地址等端到端断言和并发防超卖验证脚本。
 
 ---
 
@@ -48,7 +48,7 @@ router → controller → service → repository → model
 // service 只关心 ctx
 database.Tx(ctx, s.db, func(txCtx context.Context) error {
     // 下游 repository 全部自动复用同一个事务
-    s.products.DecreaseStock(txCtx, ...)
+    s.skus.LockStock(txCtx, ...)
 })
 
 // repository 统一从 ctx 取连接
@@ -69,14 +69,15 @@ func From(ctx context.Context, db *gorm.DB) *gorm.DB {
 | 决策 | 做法 | 理由 / 可展开点 |
 | --- | --- | --- |
 | 金额 | 数据库 `BIGINT` 存「分」，DTO 用字符串元 | 浮点算钱有精度问题；字符串对外不丢精度；面试常问 |
-| 订单明细 | 下单时写 `product_name` / `price` 快照 | 商品改名或调价后，历史订单不能变 |
+| 订单明细 | 下单时写 `product_name` / `sku_code` / `sku_spec` / `price` 快照 | 商品改名、调价或删 SKU 后，历史订单不能变 |
+| 多规格 SKU | `product_skus` 独立价格/库存/销量；`products` 的价格/库存是聚合展示字段 | SKU 才是库存与下单的最小单位；商品列表筛选和旧客户端继续用聚合值，不用每次聚合子查询 |
 | 优惠券 | 用户券唯一索引 + 条件 UPDATE 占库存 + 订单内 CAS 核销 | 领取不超发、每人每券一张、同一张券并发使用只有一单成功；取消/超时退回 |
 | 错误处理 | `BizError{Code, Message, Err}`，`Err` 只进日志 | 对外文案稳定可测，对内保留堆栈与根因 |
 | 错误码 | 按段位：1xxxx 通用 / 2xxxx 用户 / 3xxxx 商品 / 4xxxx 订单 / 5xxxx 支付回调 | 前端可按段位做统一处理，新增模块不冲突 |
 | 响应 | `{code, message, data, request_id}` | request_id 同时出现在响应与日志，方便用户报障定位 |
 | 配置 | viper + 默认值 + 启动校验 + BindEnv | 缺配置直接启动失败，不带病运行 |
 | 日志 | zap + lumberjack，GORM 日志也接 zap | 一套格式、一套级别，避免"两套日志" |
-| 鉴权 | JWT HS256，中间件只验签不查库 | 无状态、易水平扩展；用户状态在 `/profile` 二次校验 |
+| 鉴权 | JWT HS256；`Auth` 只验签，`RequireActiveUser` / `RequireAdmin` 再查库确认状态与角色 | 不能把角色/状态写死进 JWT，否则禁用或降权后旧 token 仍能越权；用一次主键查询换立即生效 |
 | 密码 | bcrypt（cost 10） | 自带 salt，慢哈希抗爆破 |
 | 软删除 | `gorm.DeletedAt` | 商品被删后订单仍能引用 |
 | 分页 | 统一 `PageReq.Normalize()`，size 上限 100 | 防止 `size=100000` 打穿数据库 |
@@ -85,7 +86,7 @@ func From(ctx context.Context, db *gorm.DB) *gorm.DB {
 
 ---
 
-## 3. 三个值得展开讲的难点
+## 3. 四个值得展开讲的难点
 
 ### 难点一：库存超卖（最有含金量）
 
@@ -100,30 +101,32 @@ if product.Stock >= qty {
 }
 ```
 
-**正确做法**：把"判断"和"扣减"压成一条原子 UPDATE，并把「可售库存」和「锁定库存」分开。
+**正确做法**：把"判断"和"扣减"压成一条原子 UPDATE，并把「可售库存」和「锁定库存」分开；多规格下以 SKU 为库存权威。
 
 ```sql
--- 下单：可售 → 锁定
-UPDATE products
+-- 下单：可售 → 锁定（商品是否上架由先锁商品行后检查）
+UPDATE product_skus
    SET stock = stock - ?, locked_stock = locked_stock + ?
  WHERE id = ? AND status = 1 AND stock >= ?;
 
 -- 支付成功：锁定 → 已售
-UPDATE products
+UPDATE product_skus
    SET locked_stock = locked_stock - ?, sales = sales + ?
  WHERE id = ? AND locked_stock >= ?;
 
 -- 取消 / 超时未支付：锁定 → 可售
-UPDATE products
+UPDATE product_skus
    SET stock = stock + ?, locked_stock = locked_stock - ?
  WHERE id = ? AND locked_stock >= ?;
 ```
 
 `RowsAffected == 0` 的含义分三种：
 
-- 下单：可售不足或已下架 → `40004` / `40005`，整单回滚；
+- 下单：SKU 已停用或库存不足 → `30010` / `40004`；商品下架由锁商品行后的状态检查返回 `40005`；
 - 支付：锁定数量不足 → 数据被外部改动，回滚并打 ERROR（正常不会发生）；
-- 取消：锁定数量不足 → 同上，避免把库存加成负数。
+- 取消：锁定数量不足 → 跳过该 SKU、订单仍可取消，不凭空回补库存。
+
+`products.price / stock / locked_stock / sales` 保留为聚合：最低启用 SKU 价、启用 SKU 库存之和、全部 SKU 锁定/销量之和。订单事务按增量维护，后台改 SKU 后按最终列表重算，保证列表筛选和旧接口不断。库存扣减仍以 SKU 行为权威。
 
 **为什么安全**：InnoDB 对这条 UPDATE 加行锁，判断和扣减在同一个原子操作里，不存在"两个事务都判断通过"的窗口；`locked_stock >= ?` 让重复释放变成 0 行影响。
 
@@ -143,7 +146,7 @@ UPDATE products
 
 下单要同时做「锁库存 + 写订单 + 写明细 + 删购物车」，任何一步失败都要整体回滚，所以整段包在 `database.Tx` 里。
 
-一个容易忽略的点：**加锁顺序**。如果订单 A 先锁商品 1 再锁商品 2，订单 B 反过来，就会互相等待形成死锁。所以下单前按 `product_id` 升序排序，让所有事务以相同顺序申请行锁。
+一个容易忽略的点：**加锁顺序**。如果订单 A 先锁商品 1 再锁商品 2，订单 B 反过来，就会互相等待形成死锁。当前下单事务先对本次结算的购物车行做 `SELECT ... FOR UPDATE`（同一购物车项只能被一笔订单消费），再按 `product_id` 升序锁商品行、按 `sku_id` 升序锁 SKU 行；后台编辑 SKU 也遵守商品→SKU 的顺序，订单取消/支付复用同一顺序。
 
 ### 难点三：订单状态机（CAS）
 
@@ -167,6 +170,16 @@ UPDATE orders SET status = 4 WHERE id = ? AND user_id = ? AND status = 3
 越权确认别人的订单会被 `user_id` 条件挡掉（返回 404，不暴露订单存在性）。管理员发货没有「归属」概念，
 Service 用订单自己的 `user_id` 复用同一段 CAS SQL，管理员身份由 `RequireAdmin` 保证。
 
+### 难点四：多规格 SKU 与兼容旧接口（C4）
+
+**为什么拆表**：价格、库存、销量都按规格不同，不能塞在商品行里。`product_skus` 保存 `sku_code`、`spec`、`price`、`stock`、`locked_stock`、`sales`、`status`、`is_default`；SKU 只启停、不物理删除，历史订单还能回查。规格先做自由文本（如 `颜色:黑;尺码:M`），不做属性模板和笛卡尔积矩阵，控制范围。
+
+**兼容旧接口**：`products.price / stock / locked_stock / sales` 继续存在，但只是聚合展示字段；不传 `skus` 创建商品时自动生成 `DEFAULT / 默认` SKU，旧 `product_id` 加购解析到默认/首个启用 SKU。旧 `price`/`stock` 更新只在商品恰好有一个启用 SKU 时生效，多 SKU 必须传 `skus`，避免误改某个规格。
+
+**一致性**：购物车唯一键改为 `(user_id, sku_id)`；订单写入 `sku_id / sku_code / sku_spec` 快照；闸门和对账全部按 SKU key。事务里先锁本次结算的购物车行、再按 id 升序锁商品和 SKU，SKU 条件 UPDATE 是库存权威，商品聚合字段在同一事务内增量维护；后台编辑则按最终 SKU 列表重算。预占释放只对真正释放成功的 SKU 做，且 SKU 已停用时只减锁定库存、不增加商品可售聚合。
+
+**取舍**：商品列表的价格/库存有缓存陈旧窗口（列表 TTL 内），下单仍以 SKU 行条件更新为准；旧缓存没有 `skus` 时按未命中处理。管理后台已用 SKU 表格编辑规格，商城详情页按规格切换价格/库存并传 `sku_id` 加购；商品列表仍展示聚合最低价，未做规格模板/笛卡尔积矩阵。
+
 ### 附带：两个踩过的真实坑
 
 | 坑 | 现象 | 原因 | 解决 |
@@ -183,16 +196,17 @@ Service 用订单自己的 `user_id` 复用同一段 CAS SQL，管理员身份�
 | --- | --- | --- |
 | `users` | 用户 | `uk_username`、`uk_email`（`NULL` 不占唯一）、`idx_deleted_at` |
 | `categories` | 分类 | `parent_id`（0=顶级）、`sort`、软删除 |
-| `products` | 商品 | `price` 存分、`stock`（可售）、`locked_stock`（待支付占用）、`sales`（支付成功才累加）、`status`、`idx_category_id` |
-| `cart_items` | 购物车 | `uk_user_product`（唯一索引最左前缀即 `user_id`，不再单建索引） |
+| `products` | 商品 | `price` 存分、`stock`/`locked_stock`/`sales`（SKU 聚合展示）、`status`、`idx_category_id` |
+| `product_skus` | 商品 SKU | `uk_product_sku_code(product_id,sku_code)`、`uk_product_sku_spec(product_id,spec)`；独立价格/库存/销量/启停/默认标记 |
+| `cart_items` | 购物车 | `uk_user_sku(user_id,sku_id)`（唯一索引最左前缀即 `user_id`，不再单建索引） |
 | `orders` | 订单 | `uk_order_no`、`idx_user_status_created`（用户维度）、`idx_status_created`（超时扫描维度）；含原价/优惠/实付与券名快照 |
-| `order_items` | 订单明细 | `idx_order_id`、商品名与单价快照 |
+| `order_items` | 订单明细 | `idx_order_id`、商品名/单价/SKU 编码与规格快照 |
 | `coupons` | 优惠券模板 | 面额/门槛（分）、发放总量、已领数量、领取使用窗口、启停状态 |
 | `user_coupons` | 用户持券 | `uk_user_coupon(user_id,coupon_id)` 每人每券一张；`order_id` 绑定占用订单 |
 
 索引设计可以讲的两点：
 
-1. `cart_items` 只建 `(user_id, product_id)` 唯一索引——按用户查购物车走最左前缀，多建一个 `idx_user_id` 是浪费。
+1. `cart_items` 只建 `(user_id, sku_id)` 唯一索引——按用户查购物车走最左前缀，多建一个 `idx_user_id` 是浪费；同一商品不同规格可分别加入购物车。
 2. `orders` 的联合索引顺序是 `(user_id, status, created_at)`，正好覆盖"我的订单按状态筛选、按时间倒序"的查询。
 
 ---
@@ -209,10 +223,12 @@ POST /auth/login
 后续请求
   → middleware.Auth 解析 Bearer token（验签 + 校验 issuer + 校验过期）
   → 把 user_id 写入 gin.Context
+  → RequireActiveUser 按 user_id 查库确认账号仍启用
+  → RequireAdmin（仅管理接口）再确认 role=1
   → controller 从 ctx 取 user_id 调用 service
 ```
 
-**为什么中间件不查库**：JWT 的意义就是无状态，每个请求查一次库等于把无状态优势抵消了。代价是"封禁用户不能立即生效"，补救方案是黑名单（Redis）或短过期 + 刷新 token——可以作为后续优化讲。
+**为什么不在 JWT 里放状态/角色**：JWT 一旦签发就改不了。账号被禁用或管理员被降权后，旧 token 在过期前仍能使用，这是权限模型里最常见的洞。当前用 `RequireActiveUser` / `RequireAdmin` 每次查一次主键，换「禁用/降权立即生效」。代价是受保护请求多一次数据库查询；量更大时可以加用户状态版本号 + Redis 缓存，而不是退回把状态放进长期 token。
 
 ---
 
@@ -224,9 +240,9 @@ POST /auth/login
 
 | 段位 | 范围 | 说明 |
 | --- | --- | --- |
-| 1xxxx | 10000-10005 | 通用：内部错误、参数、404、401、403、限流 |
+| 1xxxx | 10000-10006 | 通用：内部错误、参数、404、401、403、限流、依赖未就绪（503） |
 | 2xxxx | 20001-20005 | 用户与认证 |
-| 3xxxx | 30001-30008 | 分类与商品 |
+| 3xxxx | 30001-30012 | 分类、商品与 SKU（30009 SKU 不存在、30010 SKU 停用、30011 编码重复、30012 规格重复） |
 | 4xxxx | 40001-40014 | 购物车、订单、地址与优惠券（40008 幂等请求处理中、40009 收货地址不存在、40010 券不存在、40011 已领完、40012 重复领取、40013 券不可用、40014 未达门槛） |
 | 5xxxx | 50001-50002 | 支付回调：验签失败、金额不一致 |
 
@@ -246,15 +262,18 @@ POST /auth/login
 
 | 脚本 | 内容 |
 | --- | --- |
-| `scripts/smoke.ts` | 81 项断言：注册/登录/鉴权/分类/商品/购物车/下单/支付/发货/确认收货/取消/删除守卫 |
-| `scripts/load.ts` | 并发下单压测，验证不超卖 |
+| `scripts/smoke.ts` | 82 项断言：注册/登录/鉴权/分类/商品/购物车/下单/支付/发货/确认收货/取消/删除守卫 |
+| `scripts/sku-test.ts` | 多规格 SKU：创建/唯一约束/默认规格、按 SKU 加购下单、取消释放、支付销量、停用与公开/管理端可见性、旧接口兼容 |
+| `scripts/load.ts` | 20 并发下单正确性验证，检查不超卖；不作为容量基准 |
 | `scripts/db-init.ts` | 幂等导入 SQL（解决 initdb 只跑一次的问题） |
 | `scripts/idem-test.ts` | 幂等键：10 并发同 key 只出 1 单、库存只减 1、重放同 id |
 | `scripts/ratelimit-test.ts` | 限流：登录/下单 burst 之后返回 429，带 `Retry-After` |
 | `scripts/pay-test.ts` | 支付回调：错误签名/过期时间戳/篡改报文 401、金额不一致 400、重复回调幂等、已取消订单 409 |
 | `scripts/address-test.ts` | 收货地址：CRUD、默认切换、越权 404、上限 20、用地址下单快照、删地址不影响历史订单（24 项） |
 | `scripts/coupon-test.ts` | 优惠券：并发领取不超发、重复领取、失效/越权券、订单金额、取消退回、支付后保持已使用、并发用券、停发与幂等重放（52 项） |
-| `go test ./...` | 纯函数与 Redis 依赖单测：幂等键、库存闸门、限流（miniredis）、分类树、支付签名 |
+| `go test ./...` | 纯函数与 Redis 依赖单测：幂等键、库存闸门、限流（miniredis）、分类树、SKU 校验/聚合、支付签名 |
+
+CI（GitHub Actions）跑 `go` 四个检查、`admin`/`mall-web` 前端矩阵 typecheck+build、`scripts` 类型检查、`docker compose config` 和 Grafana 看板 JSON 校验；不启动 MySQL/Redis/RocketMQ，因此 E2E 脚本仍在本地执行。
 
 ---
 
@@ -265,12 +284,12 @@ POST /auth/login
 | 订单状态机 | 已覆盖待支付→已支付→已发货→已完成，以及待支付→已取消；缺退款/退货 | 退款要处理库存回补与资金原路退回 |
 | 支付回调仍是模拟网关 | 没有第三方支付流水、退款回调与日终对账 | 真实接入时补 `payments` 表、退款与对账任务 |
 | 权限只有用户/管理员两级 | 管理后台已有，但没有权限点/租户隔离 | 权限点/RBAC 表、租户维度 |
-| 常见业务模块未做 | 评价、收藏、站内信未实现；优惠券已补满减券主链路 | 按面试方向取舍 |
+| 常见业务模块未做 | 评价、站内信未实现；收藏、优惠券已补主链路 | 按面试方向取舍 |
 | 优惠券范围 | 仅满减券；不支持分类限制、叠加、支付后退款退券与过期任务 | 当前靠唯一索引/条件更新/CAS 保证正确性；更复杂营销规则按需扩展 |
 | 搜索走 `LIKE %x%` | 数据量大时全表扫 | 全文索引 / ES |
 | 缓存只覆盖商品详情与列表 | 购物车、订单仍查库 | 热点缓存 + 本地二级缓存 |
 | 分页用 OFFSET | 深分页越翻越慢 | keyset（游标）分页 |
-| 无链路追踪 / 无告警面板 | 跨服务排查、故障发现靠人 | OpenTelemetry + Grafana 告警 |
+| 无链路追踪 / 未接告警通知 | 跨服务排查靠日志与 request_id；Grafana 看板与 7 条告警规则已有，但告警只在 Prometheus 中查看，未接 Alertmanager/通知渠道 | 下一步接 Alertmanager 通知 + OpenTelemetry |
 
 ---
 
@@ -286,7 +305,7 @@ A：需要携带「对外文案 + 错误码 + 对内原因」三样信息。cont
 A：目前不能，这是无状态的代价。可加 Redis 黑名单（按 jti）或缩短有效期 + refresh token。
 
 **Q：订单号为什么用「时间戳 + 随机数」？**
-A：可读、可按时间排序、冲突概率低；真正兜底是 `uk_order_no` 唯一索引，插入冲突会报错而不是产生脏数据。
+A：14 位本地时间戳便于排查，后接 8 字节密码学随机数（16 位 hex）降低同秒碰撞概率；`uk_order_no` 仍是最终兜底，冲突时不会产生脏数据。生产级高吞吐可进一步换 ULID/Snowflake 并对唯一冲突重试。
 
 **Q：为什么不给订单加软删除？**
 A：订单是财务数据，业务上只允许状态流转（取消），不允许物理/逻辑删除，否则对账会缺数据。
@@ -325,7 +344,7 @@ A：幂等、限流、超时取消、缓存、监控告警、CI/CD、密钥管�
 
 ### 11.1 缓存什么
 
-只缓存 **商品详情** `GET /api/v1/products/:id`：读多写少、热点集中。列表、购物车、订单不缓存——它们要么带用户维度，要么必须实时。
+缓存 **商品详情** `GET /api/v1/products/:id` 和 **公开商品列表** `GET /api/v1/products`：读多写少、热点集中。购物车、订单不缓存——它们带用户维度，必须实时；列表缓存只有 30s 短 TTL + 版本号失效，库存变化不逐单清列表。
 
 ```text
 mall:product:detail:{id}     商品详情 JSON，TTL 60s + 0~20% 随机抖动
@@ -384,7 +403,7 @@ mall:product:detail:{id}:lock  分布式锁，SETNX + 5s 过期
 
 ### 11.7 已知取舍
 
-- 缓存里包含 `stock`：下单/取消在**事务提交后**删除相关商品缓存，所以不会出现「刚下完单还显示旧库存」；只有并发写的极短窗口内可能读到旧值；
+- 缓存里包含商品聚合库存与 SKU 库存：下单/取消在**事务提交后**删除相关商品缓存，所以不会出现「刚下完单还显示旧库存」；只有并发写的极短窗口内可能读到旧值；
 - 改分类名会失效该分类下所有商品缓存（`ListIDsByCategory` + pipeline），`category_name` 立即更新；
 - 多实例 + 锁只能降低回源概率，不能完全消除（锁超时或 Redis 抖动时仍可能重复查库），属于可接受的「至少一次回源」。
 
@@ -497,7 +516,7 @@ mall:product:list:{version}:{hash} ← 查询条件的哈希进 key
   ↓
   逐单、每单一个独立事务：
     UPDATE orders SET status = 2 WHERE id = ? AND status = 0        -- CAS
-    UPDATE products SET stock = stock + ?, locked_stock = locked_stock - ?   -- 逐项释放
+    UPDATE product_skus SET stock = stock + ?, locked_stock = locked_stock - ?   -- 逐项释放
   ↓
   事务提交后再删商品详情缓存
 ```
@@ -516,7 +535,7 @@ mall:product:list:{version}:{hash} ← 查询条件的哈希进 key
 | --- | --- |
 | 扫描之后、取消之前用户支付了 | CAS 失败 → 跳过，不会误释放库存 |
 | 用户手动取消与定时任务并发 | 同上，只有一个成功 |
-| 释放库存时 `locked_stock` 不足 / 商品已删除 | 记日志后跳过该商品，**订单照常取消**；不凭空回补可售库存，避免人为超卖 |
+| 释放库存时 `locked_stock` 不足 / SKU 不存在 | 记日志后跳过该 SKU，**订单照常取消**；不凭空回补可售库存，避免人为超卖 |
 | 服务重启 | 任务随进程退出，重启后继续扫描，未取消的订单不会丢 |
 | 待支付订单堆积超过 `scan_batch` | 下一轮接着扫，按 id 推进不会饿死 |
 
@@ -597,7 +616,7 @@ mqHealthy = 最近一次 SendDelay 是否成功
 **三个必须说清的设计点**：
 
 1. **`-2` 语义**：avail key 不存在时返回 `-2`，表示"未预热"，跳过闸门而不是判定没库存。冷启动立刻可用，预热交给对账。
-2. **release 幂等**：以 `mall:stock:reserve:{order_no}` 的记录为准，没记录就是已释放；且 avail key 缺失时只删记录、不加库存，等对账写回，避免凭空调大。
+2. **release 幂等**：以 `mall:stock:sku:reserve:{order_no}` 的记录为准，没记录就是已释放；且 avail key 缺失时只删记录、不加库存，等对账写回，避免凭空调大。
 3. **令牌 TTL > 订单超时**（配置强制校验）：否则订单还没到期令牌先过期，对账会把可用量写大。
 
 **对账**：按 id 游标轮转，`MGET` 一页后与 MySQL 比较，不等就覆盖；只写 Redis，从不写 MySQL，方向单向收敛。启动即跑一轮，兼作预热。
@@ -617,13 +636,13 @@ mqHealthy = 最近一次 SendDelay 是否成功
 | 怎么证明没超卖 | `load.ts` 20 并发抢 5 件，成功数恒为 5，最终 `stock=0` |
 | 怎么证明对账有效 | 手工把 avail 改成 999，等一轮对账后应回到 MySQL 值 |
 
-## 14. 可观测性：Prometheus 指标
+## 14. 可观测性：Prometheus 指标与 Grafana 看板
 
 **为什么做**：日志能回答"这一单为什么失败"，指标回答"整体健康吗、故障从什么时候开始"。
 
 **一句话定位**：指标是旁路，关掉或采集失败都不影响主流程；开关是配置项，代码里没有 `if enabled` 分支。
 
-**12 个指标分三层**：
+**15 个自定义指标分三层**：
 
 | 层 | 指标 | 能回答什么 |
 | --- | --- | --- |
@@ -651,6 +670,9 @@ mqHealthy = 最近一次 SendDelay 是否成功
 | 为什么不用 gin-prometheus 中间件 | 它默认拿原始 path 当标签，基数不可控；自己写 10 行反而更安全 |
 | `/metrics` 要不要鉴权 | 本地/内网不鉴权；对外应单独端口或网关限源，不能和业务接口混在一起暴露 |
 | 怎么发现闸门把库存判少了 | `gate_decisions{decision="reject"}` 与 MySQL 实际扣减失败数对比；差异持续存在就查对账 |
+| 监控做到哪一步 | Compose 内置 Prometheus + Grafana，自动加载数据源与看板，配置了 7 条告警规则；目前未接 Alertmanager，告警状态在 Prometheus `/alerts` 查看，通知渠道是下一步 |
+
+**落地形态**：`deploy/monitoring/` 下用配置文件管理抓取目标、Grafana provisioning 和看板 JSON；看板覆盖 QPS、5xx、P95、下单/支付/取消、限流、缓存命中、闸门与对账、MQ；告警包括实例不可达、5xx > 5%、P95 > 1s、下单错误、闸门 Redis 错误、对账 15 分钟未成功、MQ 错误。所有监控端口只绑定 `127.0.0.1`。
 
 ## 15. 下单幂等（Idempotency-Key）
 
@@ -701,7 +723,7 @@ mqHealthy = 最近一次 SendDelay 是否成功
 
 **fail-open**：Redis 挂了就放行 + WARN。限流失效的代价是「可能被刷一阵」，而拒绝全部请求的代价是「服务全挂」。
 
-**参数怎么定**：`burst` 是瞬时容忍度。压测 20 并发，所以 `order_burst` 必须 ≥ 20，否则会出现「限流把压测挡住」的假故障——这类问题面试里很能体现你是否真的跑过。
+**参数怎么定**：`burst` 是瞬时容忍度。库存正确性脚本会并发发出 20 个下单请求，所以 `order_burst` 必须 ≥ 20，否则会出现「限流挡住测试」的假故障；这不代表系统的容量上限是 20 并发。
 
 **高频追问**：
 
@@ -753,11 +775,12 @@ mqHealthy = 最近一次 SendDelay 是否成功
 管理接口就会继续放行，这是权限模型里最常见的洞。`RequireAdmin` 每次请求按 `user_id` 查一次库，
 换「改完立即生效」；管理员接口调用频率低，一次主键查询可以接受。
 
-**中间件顺序**：`Auth`（解析 token → 写 `user_id`）→ `RequireAdmin`（查库确认角色 + 状态）。
-两者拆开而不是合并：只读接口只需要 `Auth`，写接口再叠 `RequireAdmin`。
+**中间件顺序**：普通用户接口是 `Auth`（解析 token → 写 `user_id`）→ `RequireActiveUser`（查库确认状态）；
+管理接口是 `Auth` → `RequireAdmin`（查库确认角色 + 状态）。拆开是为了复用鉴权解析，
+同时把「账号是否仍允许交易」和「是否是管理员」分别表达清楚。
 
 **注册限流**：`POST /users` 按 IP 令牌桶（默认 5/s、burst 20）。burst 设大一点是为了容纳压测脚本
-初始化 N 个账号；脚本遇 429 会等待令牌补充后重试。指标带 `scope="register"`。
+初始化 N 个账号；脚本遇 429 会等待令牌补充后重试。指标带 `scope="register"`。这是测试初始化流量，不是容量基准。
 
 **高频追问**：
 
@@ -822,10 +845,9 @@ MySQL 行锁让一个成功、一个 `affected=0`。输的一方不能在自己�
 
 **默认地址一致性**：
 - 第一条地址自动默认；`is_default` 只代表「设为默认」的意图，编辑默认地址传 `false` 不会取消默认，避免出现无默认可用的状态；
-- 设置默认：同一事务内先 `UPDATE ... SET is_default=0 WHERE user_id=?`，再把目标地址置 1；
+- 设置默认：同一事务内先 `UPDATE ... SET is_default=0 WHERE user_id=?`，再把目标地址置 1；地址写操作先锁用户行，串行化同一用户的默认切换与数量上限检查；
 - 删除默认：同一事务内删除后取 `ORDER BY updated_at DESC LIMIT 1` 的剩余地址提升为默认；
-- 为什么不在表上做唯一索引：MySQL 没有部分唯一索引，`UNIQUE(user_id, is_default)` 会让每个用户只能有一条非默认；
-  默认地址唯一性依赖事务内「先清后设」，单用户操作频率低，当前够用。
+- 数据库兜底：`013_user_address_default_unique.sql` 增加生成列 `default_user_id = CASE WHEN is_default=1 THEN user_id ELSE NULL END`，在该列上建唯一索引；非默认行都是 NULL，因此每个用户可有多条非默认，但最多一条默认。迁移会把历史重复默认收敛到 id 最大的一条。
 
 **下单为什么存快照不存外键**：
 - 订单是交易凭证，地址会被修改或删除，历史订单必须保留当时的收货信息；
@@ -840,8 +862,8 @@ MySQL 行锁让一个成功、一个 `affected=0`。输的一方不能在自己�
 | 问题 | 答法 |
 | --- | --- |
 | 为什么下单不直接关联 address_id | 地址可变/可删，订单需要不可变快照；也防止改地址影响历史订单与对账 |
-| 默认地址会不会有多个 | 同一事务内先清后设；没有数据库唯一约束，默认唯一性靠这段事务逻辑 |
-| 地址上限怎么保证 | Service 事务内 `COUNT` 校验 20 条上限；极端并发创建可能短暂超额，需要严格约束时应加锁或数据库约束 |
+| 默认地址会不会有多个 | 同一事务内先清后设 + 用户行锁串行化，数据库生成列唯一索引兜底；迁移先处理历史重复数据 |
+| 地址上限怎么保证 | Service 在事务内先锁用户行，再 `COUNT` 校验 20 条上限；同一用户的地址写操作串行化 |
 | 删除默认地址怎么办 | 事务内提升最近更新时间的一条；没有剩余地址则暂无默认，下次新建地址会自动默认 |
 | 地址接口怎么防越权 | 所有查询/更新都带 `user_id`；删除/编辑/设默认/下单引用别人的地址一律 404，不区分「不存在」和「不是你的」 |
 

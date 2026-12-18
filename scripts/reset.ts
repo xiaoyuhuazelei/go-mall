@@ -144,6 +144,8 @@ const DB_ORDER = [
   "user_coupons",
   "coupons",
   "user_addresses",
+  "user_favorites",
+  "product_skus",
   "products",
   "categories",
   "users",

@@ -103,7 +103,7 @@ async function submit() {
       </div>
 
       <footer class="showcase__foot">
-        <span>Go 1.22 · Gin · GORM</span>
+        <span>Go 1.26 · Gin · GORM</span>
         <span>Operations · 2026</span>
       </footer>
     </section>

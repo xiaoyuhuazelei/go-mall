@@ -1,0 +1,75 @@
+# 告警规则：只依赖 mall_* 指标与 up，不假设 Alertmanager 已接入。
+# 当前可通过 Prometheus 的 /alerts 查看状态；通知渠道（Alertmanager/Webhook）见 deploy/monitoring/README.md。
+groups:
+  - name: mall-api
+    rules:
+      - alert: MallAPIInstanceDown
+        expr: up{job="mall-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "mall-api 实例不可达（{{ $labels.instance }}）"
+          description: "Prometheus 已连续 2 分钟无法抓取 {{ $labels.instance }} 的 /metrics。"
+
+      - alert: MallHigh5xxRate
+        expr: |
+          sum(rate(mall_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(mall_http_requests_total[5m])), 1e-9)
+            > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "接口 5xx 比例超过 5%"
+          description: "最近 5 分钟 5xx 请求占比持续高于 5%，请查看 HTTP 状态面板与 error 日志。"
+
+      - alert: MallHighP95Latency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(mall_http_request_duration_seconds_bucket[5m]))
+          ) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "接口 P95 延迟超过 1s"
+          description: "最近 5 分钟整体 P95 延迟持续高于 1 秒；结合路由维度定位慢接口。"
+
+      - alert: MallOrderCreationErrors
+        expr: sum(increase(mall_orders_created_total{result="error"}[5m])) > 3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "下单错误数异常"
+          description: "最近 5 分钟非库存原因的下单错误超过 3 次；库存不足单独记在 out_of_stock。"
+
+      - alert: MallStockGateRedisErrors
+        expr: sum(increase(mall_stock_gate_errors_total[5m])) > 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "库存闸门 Redis 错误"
+          description: "闸门 Redis 调用连续失败；链路会 fail-open，需关注 Redis 与降级后的 MySQL 压力。"
+
+      - alert: MallStockReconcileStale
+        expr: |
+          (time() - max(mall_stock_reconcile_last_success_timestamp)) > 900
+            and max(mall_stock_reconcile_last_success_timestamp) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "库存对账超过 15 分钟未成功"
+          description: "对账任务可能卡住或失败；库存准入值可能与 MySQL 漂移。"
+
+      - alert: MallMQErrors
+        expr: sum(increase(mall_mq_messages_total{result="error"}[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RocketMQ 收发出现错误"
+          description: "MQ 只做超时取消加速；生产失败会降级扫表，但持续错误仍应排查。"

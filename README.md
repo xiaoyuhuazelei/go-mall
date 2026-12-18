@@ -3,31 +3,34 @@
 [![CI](https://github.com/xiaoyuhuazelei/go-mall/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaoyuhuazelei/go-mall/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Go 1.26 + Gin + GORM 商城后端：缓存击穿保护、库存防超卖、RocketMQ 超时取消、Prometheus 指标。
+Go 1.26 + Gin + GORM 商城后端：多规格 SKU、缓存击穿保护、SKU 级库存防超卖、RocketMQ 超时取消、Prometheus/Grafana 监控。
 
 > 用于面试展示的完整后端项目：分层清晰、边界明确、关键路径可验证。
-> 81 项冒烟断言 + 优惠券/支付回调/地址簿专项断言 + 并发压测 + 超时链路自动化测试。
+> 82 项冒烟断言 + 多规格 SKU/优惠券/支付回调/地址簿/收藏专项断言 + 并发防超卖正确性验证 + 超时链路自动化测试。
 >
 > 配套管理后台：`admin/`（Vue 3 + TypeScript + Element Plus），覆盖登录、数据概览、商品、分类、订单、优惠券与用户管理。
 >
-> 配套用户商城前端：`mall-web/`（Vue 3 + TypeScript + Vite + Pinia），覆盖首页、分类搜索、商品详情、购物车、结算下单、优惠券、订单、登录注册与个人中心，采用自绘的奶油/朱红商城视觉。
+> 配套用户商城前端：`mall-web/`（Vue 3 + TypeScript + Vite + Pinia），覆盖首页、分类搜索、商品详情、购物车、结算下单、优惠券、收藏、订单、登录注册与个人中心，采用自绘的奶油/朱红商城视觉。
 
 ## 功能亮点
 
 - **分层**：`router → controller → service → repository → model`，`pkg/*` 不反向依赖 `internal/*`
 - **缓存**：商品详情 cache-aside，singleflight 合并回源 + 分布式锁 + 逻辑过期后台刷新 + 列表版本号
-- **库存**：`stock / locked_stock / sales` 三态 + 条件 UPDATE，Redis 准入闸门（fail-open）与对账收敛
-- **商品**：分类树（最多 3 级、移动防环），按父分类筛选自动包含子分类
+- **库存**：SKU 级 `stock / locked_stock / sales` 三态 + 条件 UPDATE，Redis 准入闸门（fail-open）与 SKU 级对账收敛
+- **商品**：多规格 SKU（独立价格/库存/销量，旧商品自动补默认规格），分类树（最多 3 级、移动防环），按父分类筛选自动包含子分类
 - **订单**：状态机 CAS（待支付→已支付→已发货→已完成 / 已取消），RocketMQ 延迟消息取消 + 扫表兜底，MQ 不可用自动降频
 - **地址簿**：收货地址增删改查 + 默认地址事务切换，下单传 `address_id` 生成收货快照，删除地址不影响历史订单
 - **优惠券**：满减券领券中心、每人每券限领 1 张、原子扣减库存；下单核销、取消/超时退回，支付后保持已使用；停发只阻止新领取，不影响已领取的券
+- **收藏**：登录用户收藏/取消收藏商品，`(user_id, product_id)` 唯一键兜底并发幂等；收藏列表分页、读取当前商品并保留已下架商品，软删除商品自动过滤
 - **支付回调**：模拟网关回调，HMAC-SHA256 验签 + 时间戳防重放 + 金额核对，重复回调幂等
-- **可观测**：zap 结构化日志 + `request_id`，Prometheus 12 类指标
+- **可观测**：zap 结构化日志 + `request_id`，15 类自定义 Prometheus 指标（另含 Go/process collector）；Compose 内置 Prometheus + Grafana，自动加载看板与 7 条基础告警规则
 - **防护**：登录按 IP、下单按用户的 Redis 令牌桶限流，Redis 不可用自动 fail-open
-- **测试**：smoke 81 项、优惠券 52 项、支付回调 17 项、收货地址 24 项、并发防超卖压测、超时链路脚本，以及一键清库脚本
-- **管理后台**：Vue 3 + TypeScript + Element Plus，管理员专用接口、角色即时生效、商品/分类/订单/优惠券/用户管理与数据概览
-- **用户商城**：Vue 3 + TypeScript + Vite + Pinia，自定义奶油/朱红商城视觉；覆盖浏览、搜索、购物车、结算、优惠券、订单、收货地址与账号的完整购物链路
-- **部署**：独立 `nginx` 网关容器，统一提供 `/admin/`（管理后台）、`/mall/`（用户商城前端）和 `/api/`（后端）三个路径
+- **测试**：smoke 82 项、多规格 SKU 专项、优惠券 52 项、支付回调 17 项、收货地址 24 项、用户收藏专项、并发防超卖正确性验证、超时链路脚本，以及一键清库脚本
+- **管理后台**：Vue 3 + TypeScript + Element Plus，管理员专用接口、角色即时生效、商品/SKU、分类、订单、优惠券、用户管理与数据概览
+- **用户商城**：Vue 3 + TypeScript + Vite + Pinia，自定义奶油/朱红商城视觉；覆盖浏览、搜索、SKU 选择、购物车、结算、优惠券、订单、收货地址与账号的完整购物链路
+- **部署**：独立 `nginx` 网关容器，统一提供 `/admin/`（管理后台）、`/mall/`（用户商城前端）和 `/api/`（后端）三个路径；Prometheus/Grafana 监控栈随全栈 Compose 启动
+
+> 多规格 SKU 前后端已贯通：管理后台提供 SKU 编辑表格，`mall-web` 商品详情支持规格选择，购物车/订单展示 SKU 快照；旧 `product_id` 加购接口仍保留兼容。
 
 ## 技术栈
 
@@ -43,6 +46,7 @@ Go 1.26 + Gin + GORM 商城后端：缓存击穿保护、库存防超卖、Rocke
 | 管理后台 | Vue 3 + TypeScript + Vite + Element Plus + Pinia（`admin/`） |
 | 用户商城前端 | Vue 3 + TypeScript + Vite + Pinia + Vue Router + Axios（`mall-web/`） |
 | 网关 | Nginx 1.27，独立容器，统一提供 `/admin/`、`/mall/`、`/api/` 三个路径 |
+| 监控 | Prometheus v2.54 + Grafana 11.2（Compose 服务，自动 provisioning 数据源/看板/告警规则） |
 
 ## 目录结构
 
@@ -57,7 +61,7 @@ internal/controller HTTP 参数绑定与响应封装
 internal/middleware 中间件（request_id / 访问日志 / 恢复 / CORS / JWT / 限流 / 管理员校验 / 回调验签）
 internal/router     路由注册与 controller 注入
 pkg                 logger / errs / response / database / cache / mq / stock / idem / ratelimit / pay / metrics / ctxdata / utils
-deploy              docker-compose、初始化 SQL、RocketMQ 配置与 Nginx 网关配置
+deploy              docker-compose、初始化 SQL、RocketMQ 配置、Nginx 网关与 monitoring（Prometheus/Grafana）配置
 scripts             接口冒烟测试（TypeScript + ts-node）
 admin               Vue 3 管理后台（独立 npm 工程；Docker 构建产物由 Nginx 网关托管）
 mall-web            Vue 3 用户商城前端（独立 npm 工程；Docker 构建产物由同一 Nginx 网关托管）
@@ -83,6 +87,7 @@ router → controller → service → repository → model
 | Redis | 7.x | 商品详情缓存；连不上会降级为无缓存模式 |
 | RocketMQ | 4.9.7 | 订单超时延迟消息；连不上自动降级为扫表 |
 | Node | 14+ | 仅测试脚本需要，脚本兼容 Node 14 |
+| Prometheus / Grafana | v2.54.1 / 11.2.0 | 仅 Docker 全栈的监控栈；不参与 Go/前端构建 |
 | Node（管理后台/用户商城） | 18.18+ | 构建/开发 `admin/` 与 `mall-web/`，Docker 构建使用 Node 20 |
 
 > Windows PowerShell 直接运行 `npm` 可能命中 `npm.ps1`，被默认执行策略拦截。无需修改执行策略：改用 `npm.cmd`，或使用仓库自带的 `admin/start-dev.cmd`、`mall-web/start-dev.cmd`（内部固定调用 `npm.cmd`）。
@@ -104,35 +109,42 @@ go run ./cmd/api -config config/config.yaml
 ```
 
 > 容器**首次**启动（数据卷为空）会自动执行 `deploy/sql`；数据卷已存在时不会重跑，
-> 需要用 `scripts/db-init.ts` 手动导入（幂等，可重复执行）。
+> 需要用 `scripts/db-init.ts` 手动导入（幂等，可重复执行）；已有数据卷上的预发/临时库可加 `--no-seed` 跳过脚本导入的演示数据与管理员种子。注意：MySQL 空卷首次启动会由 entrypoint 自动执行挂载目录中的全部 SQL，`--no-seed` 不能控制这一步；生产应使用独立的 migration-only 部署和带版本记录/回滚能力的迁移工具。正式生产不能使用本地演示 Compose。
 >
 > RocketMQ 首次拉依赖：`go get github.com/apache/rocketmq-client-go/v2@v2.1.2 && go mod tidy`。
 > 本地不启动 RocketMQ 时，把 `config.yaml` 里的 `mq.enabled` 设为 `false`，
 > 订单超时自动退回扫表模式（启动日志会打 WARN，不影响功能）。
 
-### 方式二：Docker 一键启动（MySQL + Redis + 两个 app 实例 + Nginx 网关）
+### 方式二：Docker 一键启动（MySQL + Redis + 两个 app 实例 + Nginx 网关 + 监控栈）
 
 > 从旧版 Compose（`admin` 服务内置 Nginx）升级时，先执行 `docker rm -f mall-admin` 释放 8088；新环境可忽略。
 
 ```powershell
 docker compose -f deploy/docker-compose.yml up -d --build --remove-orphans
-curl.exe http://127.0.0.1:8080/healthz   # app1
-curl.exe http://127.0.0.1:8081/healthz   # app2
+curl.exe http://127.0.0.1:8080/healthz   # app1 liveness
+curl.exe http://127.0.0.1:8080/readyz    # app1 readiness（Ping MySQL）
+curl.exe http://127.0.0.1:8081/readyz    # app2 readiness（Ping MySQL）
 # 管理后台：http://127.0.0.1:8088/admin/ （演示账号 admin / Admin@123456）
 # 用户商城前端：http://127.0.0.1:8088/mall/
 # 后端 API：http://127.0.0.1:8088/api/v1/...
+# Prometheus：http://127.0.0.1:9090
+# Grafana：http://127.0.0.1:3000 （默认 admin / mall-grafana，可用 GRAFANA_ADMIN_PASSWORD 覆盖）
 ```
 
 - 多阶段构建：`golang:1.26-alpine` 编译 → `alpine` 运行，镜像约 20MB；
+- **这份 Compose 是本地演示编排，不是生产模板**：`MALL_APP_ENV=dev`，所有宿主机端口默认只绑定 `127.0.0.1`，并自动导入演示管理员 `admin / Admin@123456`。不要直接暴露到局域网或公网；
 - **两个 app 实例共用同一个 MySQL 与 Redis**，用来演示「singleflight 只在本进程生效，跨实例靠 Redis 分布式锁」；
-- 容器内配置全部走环境变量（`MALL_MYSQL_HOST=mysql`、`MALL_REDIS_HOST=redis` 等），不依赖挂载配置文件；
+- 容器内配置全部走环境变量（`MALL_MYSQL_HOST=mysql`、`MALL_REDIS_HOST=redis`、`MALL_SERVER_TRUSTED_PROXIES=172.16.0.0/12` 等），不依赖挂载配置文件；
 - RocketMQ 的 broker 以 `user: root` 运行：命名卷 `/home/rocketmq/store` 首次创建是 root 属主，用镜像默认用户会因无写权限启动失败（退出码 253，且 `docker logs` 为空，真实日志在 `/home/rocketmq/logs/rocketmqlogs/broker.log`）；
 - `nginx` 是运行时唯一的 Nginx 网关容器，统一提供三个路径：`/admin/` 管理后台、`/mall/` 用户商城前端、`/api/` 后端（upstream `mall_api` 默认轮询 `app1`/`app2`）；根路径 `/` 会跳转到 `/mall/`；
 - `admin-build` 是一次性 Node 20 构建任务，把生产 base 为 `/admin/` 的 `admin/dist` 写入共享卷 `admin-dist` 后退出；`admin` 不再是常驻容器；
 - `mall-build` 是另一个一次性 Node 20 构建任务，把生产 base 为 `/mall/` 的 `mall-web/dist` 写入共享卷 `mall-dist` 后退出；Nginx 同时只读挂载 `admin-dist` 与 `mall-dist`；
-- 用户商城前端覆盖首页、分类搜索、商品详情、购物车、结算下单、优惠券、订单、登录注册和个人中心，只复用既有后端接口；详情见 [mall-web/README.md](mall-web/README.md)；
+- 用户商城前端覆盖首页、分类搜索、商品详情、购物车、结算下单、优惠券、收藏、订单、登录注册和个人中心，只复用既有后端接口；详情见 [mall-web/README.md](mall-web/README.md)；
 - 修改 `deploy/nginx/nginx.conf` 后执行 `nginx -t` + `nginx -s reload` 即可生效；首次启动数据库时 `008_admin_seed.sql` 会创建演示管理员。**生产环境部署前请删除该种子文件，或首次登录后立即改密**；
-- compose 里的 MySQL 密码与 JWT secret 仅供本地演示，生产请换成密钥管理。
+- Compose 默认 `MALL_MQ_ENABLED=false`，订单超时由扫表兜底；如需演示 RocketMQ 延迟消息，需先调整 `deploy/rocketmq/broker.conf` 的 `brokerIP1`、打开 `MALL_MQ_ENABLED=true` 并重启相关容器。默认演示不依赖 MQ，功能仍可验证；
+- 监控栈：`prometheus` 抓取 `app1`/`app2` 的 `/metrics`，`grafana` 通过 provisioning 自动加载数据源与看板；两者只绑定 `127.0.0.1`，告警规则见 `deploy/monitoring/prometheus/alerts.yml`，说明见 [deploy/monitoring/README.md](deploy/monitoring/README.md)；
+- Compose 里的 MySQL 密码、JWT secret、支付回调 secret 和模拟支付接口仅供本地演示。生产环境必须使用独立配置：替换全部默认密钥、关闭 `payment.mock_pay_enabled` 和前端 `VITE_MOCK_PAY_ENABLED`、移除演示种子、不要发布数据库/Redis/RocketMQ/app 端口，并在网关前加 TLS；当前模拟支付实现不包含支付流水、退款和对账。
+- `scripts/db-init.ts` 是本地/预发的幂等初始化脚本，没有 migration version/rollback 记录；正式生产应换成 goose/golang-migrate/Atlas 等版本化迁移流程。
 
 停止：
 
@@ -146,7 +158,7 @@ docker compose -f deploy/docker-compose.yml down -v   # 连数据一起删
 先按方式一启动后端（或只启动 MySQL/Redis 后用 `go run` 运行 API），再启动前端：
 
 ```powershell
-cd E:\wxworkspace\mall\admin
+cd admin
 npm.cmd install
 npm.cmd run dev
 ```
@@ -156,7 +168,7 @@ npm.cmd run dev
 如果 Windows 使用 nvm 且当前默认还是 Node 14，可以直接运行仓库自带脚本，只为当前进程使用 Node 22.10.0（不改变 `nvm` 全局版本）：
 
 ```powershell
-cd E:\wxworkspace\mall\admin
+cd admin
 .\start-dev.cmd              # npm run dev
 .\start-dev.cmd typecheck    # vue-tsc
 .\start-dev.cmd build        # typecheck + build
@@ -176,7 +188,7 @@ Get-Content deploy/sql/008_admin_seed.sql -Raw |
 先按方式一启动后端，再在另一个终端启动商城：
 
 ```powershell
-cd E:\wxworkspace\mall\mall-web
+cd mall-web
 npm.cmd install
 npm.cmd run dev
 ```
@@ -186,7 +198,7 @@ npm.cmd run dev
 如果 Windows 使用 nvm 且默认仍是 Node 14，`mall-web` 同样提供只影响当前进程的 Node 22.10.0 脚本：
 
 ```powershell
-cd E:\wxworkspace\mall\mall-web
+cd mall-web
 .\start-dev.cmd              # npm run dev
 .\start-dev.cmd typecheck    # vue-tsc
 .\start-dev.cmd build        # typecheck + build
@@ -200,7 +212,7 @@ cd E:\wxworkspace\mall\mall-web
 ### 1. 本机启动（MySQL 容器 + Go 进程）
 
 ```powershell
-cd E:\wxworkspace\mall
+# 在仓库根目录执行
 Copy-Item config/config.example.yaml config/config.yaml -Force
 docker compose -f deploy/docker-compose.yml up -d mysql redis
 go mod tidy
@@ -210,7 +222,7 @@ go run ./cmd/api -config config/config.yaml
 ### 2. 构建与静态检查
 
 ```powershell
-cd E:\wxworkspace\mall
+# 在仓库根目录执行
 go build ./...
 go vet ./...
 gofmt -l .
@@ -219,12 +231,12 @@ gofmt -l .
 管理后台与用户商城前端（需要 Node 18.18+）：
 
 ```powershell
-cd E:\wxworkspace\mall\admin
+cd admin
 npm.cmd install
 npm.cmd run typecheck
 npm.cmd run build
 
-cd E:\wxworkspace\mall\mall-web
+cd mall-web
 npm.cmd install
 npm.cmd run typecheck
 npm.cmd run build
@@ -232,25 +244,27 @@ npm.cmd run build
 
 也可以使用只影响当前进程的 Node 22.10.0 脚本：`cd admin; .\start-dev.cmd build` / `cd mall-web; .\start-dev.cmd build`。
 
-### 3. Docker 起全栈（MySQL + Redis + app1/app2 + Nginx 网关）
+### 3. Docker 起全栈（MySQL + Redis + app1/app2 + Nginx 网关 + 监控栈）
 
 ```powershell
-cd E:\wxworkspace\mall
+# 在仓库根目录执行
 docker compose -f deploy/docker-compose.yml up -d --build --remove-orphans
 docker compose -f deploy/docker-compose.yml logs -f app1
 docker compose -f deploy/docker-compose.yml logs --tail 100 admin-build mall-build
-# 浏览器打开管理后台：http://127.0.0.1:8088/admin/
-# 用户商城前端：http://127.0.0.1:8088/mall/ ；后端 API：http://127.0.0.1:8088/api/v1/...
+# 管理后台：http://127.0.0.1:8088/admin/
+# 用户商城：http://127.0.0.1:8088/mall/ ；后端 API：http://127.0.0.1:8088/api/v1/...
+# Prometheus：http://127.0.0.1:9090 ；Grafana：http://127.0.0.1:3000（admin / mall-grafana）
 docker compose -f deploy/docker-compose.yml down
 ```
 
-### 4. 测试（建表 → 冒烟 → 并发压测）
+### 4. 测试（建表 → 冒烟 → 并发正确性验证）
 
 ```powershell
-cd E:\wxworkspace\mall\scripts
+cd scripts
 npm install
 npx ts-node --transpile-only db-init.ts
 npx ts-node --transpile-only smoke.ts
+npx ts-node --transpile-only sku-test.ts
 npx ts-node --transpile-only coupon-test.ts
 npx ts-node --transpile-only load.ts --concurrency 20 --stock 5
 ```
@@ -267,7 +281,7 @@ docker compose -f deploy/docker-compose.yml logs -f mysql
 ### 6. 缓存验证
 
 ```powershell
-cd E:\wxworkspace\mall
+# 在仓库根目录执行
 # 第一次 MISS（回源数据库并写缓存），第二次 HIT
 curl.exe -i http://127.0.0.1:8080/api/v1/products/1 | Select-String "X-Cache"
 curl.exe -i http://127.0.0.1:8080/api/v1/products/1 | Select-String "X-Cache"
@@ -360,21 +374,22 @@ docker exec mall-mysql mysql --default-character-set=utf8mb4 -uroot -p123456 -e 
 
 | 日志 | 含义 | 是否需要处理 |
 | --- | --- | --- |
-| `商品已删除，跳过释放锁定库存` | 商品被删了但订单还在，无处可还 | 不需要，订单照常取消 |
+| `SKU 不存在，跳过释放锁定库存` | 订单明细对应的 SKU 已不在（通常是迁移/手工清理） | 不需要，订单照常取消 |
 | `释放锁定库存失败：locked_stock 不足` | 数据本身不一致（常见于手工改过库存） | 需要核对后修正 |
 
-核对某个商品：
+核对某个 SKU 与商品聚合库存：
 
 ```sql
 SELECT id, stock, locked_stock, sales, status, deleted_at FROM mall.products WHERE id = <id>;
+SELECT id, product_id, stock, locked_stock, sales, status FROM mall.product_skus WHERE product_id = <id>;
 
-SELECT o.id, o.status, oi.product_id, oi.quantity
+SELECT o.id, o.status, oi.product_id, oi.sku_id, oi.quantity
   FROM mall.orders o
   JOIN mall.order_items oi ON oi.order_id = o.id
  WHERE o.status = 0 AND oi.product_id = <id>;
 ```
 
-正常情况：`locked_stock` 应等于该商品「待支付订单的 quantity 之和」。
+正常情况：SKU 的 `locked_stock` 应等于该 SKU「待支付订单的 quantity 之和」；商品表的 `stock / locked_stock / sales` 应分别是启用 SKU 库存之和、全部 SKU 锁定之和、全部 SKU 销量之和。
 
 ```powershell
 docker exec mall-mysql mysql --default-character-set=utf8mb4 -uroot -p123456 -e `
@@ -395,10 +410,10 @@ npx ts-node --transpile-only reset.ts          # 只看计划
 npx ts-node --transpile-only reset.ts --yes    # 执行
 ```
 
-会清空：9 张表（`order_items`、`orders`、`cart_items`、`user_coupons`、`coupons`、`user_addresses`、`products`、`categories`、`users`，`TRUNCATE`）、`mall:*` 全部缓存与库存 key、RocketMQ 的 topic / 重试 topic / 消费组并重建。
+会清空：11 张表（`order_items`、`orders`、`cart_items`、`user_coupons`、`coupons`、`user_addresses`、`user_favorites`、`product_skus`、`products`、`categories`、`users`，`TRUNCATE`）、`mall:*` 全部缓存与库存 key、RocketMQ 的 topic / 重试 topic / 消费组并重建。
 `--keep-users` 保留用户，`--skip-redis` / `--skip-mq` 跳过对应组件。详见 [scripts/README.md](scripts/README.md) 第九节。
 
-### 11. 指标（Prometheus）
+### 11. 指标与监控（Prometheus + Grafana）
 
 `metrics.enabled: true` 时暴露 `/metrics`（不需要鉴权，仅限内网）：
 
@@ -408,6 +423,18 @@ curl http://127.0.0.1:8080/metrics | Select-String "mall_"
 
 跑一次 `smoke.ts` 后应能看到 `mall_http_requests_total`、`mall_cache_requests_total`、`mall_orders_created_total` 有数据。
 指标清单与 PromQL 示例见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 第 10.2 节。
+
+Compose 全栈启动后：
+
+```powershell
+# Prometheus 抓取 app1/app2，并加载 deploy/monitoring/prometheus/alerts.yml
+# Prometheus：http://127.0.0.1:9090
+# Grafana：http://127.0.0.1:3000 （admin / mall-grafana）
+# 看板：Mall → Mall API Overview
+curl.exe http://127.0.0.1:9090/alerts
+```
+
+监控栈的文件、告警规则、修改方式与“当前未接 Alertmanager”的边界见 [deploy/monitoring/README.md](deploy/monitoring/README.md)。
 
 ## 接口
 
@@ -425,14 +452,14 @@ curl http://127.0.0.1:8080/metrics | Select-String "mall_"
 | GET | /api/v1/categories/tree | - | 分类树（嵌套 `children`） |
 | PUT | /api/v1/categories/:id | ✅ 管理员 | 更新分类（可移动 `parent_id`，防环） |
 | DELETE | /api/v1/categories/:id | ✅ 管理员 | 删除分类（有子分类/商品则拒绝） |
-| POST | /api/v1/products | ✅ 管理员 | 创建商品（默认下架） |
-| GET | /api/v1/products | - | 商品列表（仅上架，`category_id` 自动包含子分类；支持 keyword/min_price/max_price/sort） |
-| GET | /api/v1/products/:id | - | 商品详情 |
-| PUT | /api/v1/products/:id | ✅ 管理员 | 更新商品 |
-| PATCH | /api/v1/products/:id/status | ✅ 管理员 | 上下架（库存为 0 不可上架） |
-| DELETE | /api/v1/products/:id | ✅ 管理员 | 删除商品（软删除） |
-| POST | /api/v1/cart/items | ✅ | 加购（已存在则累加） |
-| GET | /api/v1/cart | ✅ | 购物车列表（实时价格/库存） |
+| POST | /api/v1/products | ✅ 管理员 | 创建商品（默认下架）；支持 `skus`，不传则用旧 `price`/`stock` 生成默认 SKU，商品 `price`/`stock` 返回聚合值 |
+| GET | /api/v1/products | - | 商品列表（仅上架，`category_id` 自动包含子分类；支持 keyword/min_price/max_price/sort；价格/库存为聚合值） |
+| GET | /api/v1/products/:id | - | 商品详情（含启用 SKU 与 `default_sku_id`） |
+| PUT | /api/v1/products/:id | ✅ 管理员 | 更新商品；`skus` 传全量列表（含 id 可更新已有 SKU、status 启停），旧 `price`/`stock` 仅用于单启用 SKU 兼容 |
+| PATCH | /api/v1/products/:id/status | ✅ 管理员 | 上下架（聚合库存为 0 不可上架） |
+| DELETE | /api/v1/products/:id | ✅ 管理员 | 删除商品（软删除，SKU 行保留） |
+| POST | /api/v1/cart/items | ✅ | 加购（优先 `sku_id`，兼容旧 `product_id`；已存在则累加） |
+| GET | /api/v1/cart | ✅ | 购物车列表（实时 SKU 价格/库存与规格） |
 | PUT | /api/v1/cart/items/:id | ✅ | 修改数量（1~99） |
 | DELETE | /api/v1/cart/items/:id | ✅ | 删除购物车项 |
 | DELETE | /api/v1/cart | ✅ | 清空购物车 |
@@ -444,31 +471,36 @@ curl http://127.0.0.1:8080/metrics | Select-String "mall_"
 | GET | /api/v1/coupons | ✅ | 可领取优惠券列表（不含已过期/停发，带 `claimed`，未开始券也会展示） |
 | POST | /api/v1/coupons/:id/claim | ✅ | 领取优惠券（每人每券限 1 张，原子扣减限量库存） |
 | GET | /api/v1/coupons/mine | ✅ | 我的优惠券（`available` / `used` / `expired`） |
-| POST | /api/v1/orders | ✅ | 从购物车下单（事务内锁定库存），支持 `address_id` 收货快照、`user_coupon_id` 核销优惠券与 `Idempotency-Key` 去重 |
+| GET | /api/v1/favorites | ✅ | 我的收藏分页（查询当前商品信息，过滤软删除商品） |
+| POST | /api/v1/favorites | ✅ | 收藏商品（幂等） |
+| GET | /api/v1/favorites/:product_id/status | ✅ | 查询当前用户是否已收藏 |
+| DELETE | /api/v1/favorites/:product_id | ✅ | 取消收藏（幂等） |
+| POST | /api/v1/orders | ✅ | 从购物车下单（事务内按 SKU 锁定库存），支持 `address_id` 收货快照、`user_coupon_id` 核销优惠券与 `Idempotency-Key` 去重 |
 | GET | /api/v1/orders | ✅ | 我的订单分页 |
-| GET | /api/v1/orders/:id | ✅ | 订单详情（含明细快照） |
+| GET | /api/v1/orders/:id | ✅ | 订单详情（明细含 SKU 编码/规格/单价快照） |
 | POST | /api/v1/orders/:id/cancel | ✅ | 取消订单并释放锁定库存，退回该单已核销的优惠券 |
 | POST | /api/v1/orders/:id/confirm | ✅ | 确认收货（已发货 → 已完成，只能确认自己的订单） |
-| POST | /api/v1/orders/:id/pay | ✅ | 模拟支付（待支付 → 已支付，锁定库存转销量） |
+| POST | /api/v1/orders/:id/pay | ✅ | 模拟支付（待支付 → 已支付，锁定库存转销量）；仅 `payment.mock_pay_enabled=true` 时注册，生产必须关闭 |
 | POST | /api/v1/payments/callback | 签名 | 模拟支付网关回调（HMAC 签名 + 时间戳 + 金额校验，重复回调幂等） |
 | GET | /api/v1/admin/dashboard | ✅ 管理员 | 管理后台数据概览与最近订单 |
 | GET | /api/v1/admin/coupons | ✅ 管理员 | 优惠券分页（支持关键词与启用/停发状态筛选） |
 | POST | /api/v1/admin/coupons | ✅ 管理员 | 创建满减券（面额、门槛、库存与领取时间窗） |
 | PATCH | /api/v1/admin/coupons/:id/status | ✅ 管理员 | 启用/停发优惠券（停发只阻止新领取，不收回已领取的券） |
-| GET | /api/v1/admin/products | ✅ 管理员 | 全部商品（含下架），支持关键词/分类/状态/价格筛选 |
+| GET | /api/v1/admin/products | ✅ 管理员 | 全部商品（含下架，返回全部 SKU 供编辑），支持关键词/分类/状态/价格筛选 |
 | GET | /api/v1/admin/orders | ✅ 管理员 | 全部订单分页（支持订单号/收货人/手机号/状态筛选） |
 | GET | /api/v1/admin/orders/:id | ✅ 管理员 | 订单详情（管理员视角） |
 | POST | /api/v1/admin/orders/:id/ship | ✅ 管理员 | 发货（已支付 → 已发货，重复发货返回 409） |
-| GET | /healthz | - | 健康检查 |
+| GET | /healthz | - | 存活检查（liveness，不检查依赖） |
+| GET | /readyz | - | 就绪检查（Ping MySQL，依赖不可用返回 503） |
 | GET | /metrics | - | Prometheus 指标（`metrics.enabled` 打开时） |
 
 鉴权方式：请求头 `Authorization: Bearer <token>`（支付回调除外，用 `X-Pay-Timestamp` + `X-Pay-Signature` 验签）。
 接口分三档：公开（`-`）、登录用户（`✅`）、管理员（`✅ 管理员`）；支付回调标为「签名」。
 
-> Docker 部署时，上述接口的外部统一入口为 `http://<gateway-host>:8088/api/v1/...`（Nginx 网关）；管理后台与用户商城等客户端共用该入口，网关默认在 `app1` / `app2` 之间轮询。
+> 当前 Compose 的网关入口是 `http://127.0.0.1:8088/api/v1/...`，宿主机端口默认只绑定回环地址；管理后台与用户商城等客户端共用该入口，网关默认在 `app1` / `app2` 之间轮询。跨机访问必须在部署层显式调整端口、加 TLS 和访问控制，不要直接暴露演示配置。
 
 **管理员**：注册接口永远只产生普通用户（`role=0`），不提供任何自助提权入口。
-第一个管理员由运维改库或导入种子脚本授予；角色每次请求查库校验，改完立即生效，不用重新登录。
+第一个管理员由运维改库或导入种子脚本授予；管理员接口每次请求查库校验角色和状态，降权/禁用立即生效。用户侧受保护接口也会查库校验账号状态，因此被禁用用户的旧 token 不能再下单。
 
 本地演示可使用 `deploy/sql/008_admin_seed.sql` 创建 `admin / Admin@123456`（**生产环境请删除或立即改密**）。
 已有数据库导入：
@@ -516,7 +548,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/api/v1/profile `
 
 | 段位 | 范围 | 说明 |
 | --- | --- | --- |
-| 1xxxx | 10000-10005 | 通用：内部错误、参数错误、404、401、403、限流 |
+| 1xxxx | 10000-10006 | 通用：内部错误、参数错误、404、401、403、限流、依赖未就绪（503） |
 | 2xxxx | 20001-20005 | 用户：不存在、已存在、密码错误、token 无效、账号禁用 |
 | 3xxxx | 30001-30008 | 分类与商品：不存在、重名、有子分类/商品、价格非法、库存非法、分类层级超限 |
 | 4xxxx | 40001-40014 | 购物车、订单、地址与优惠券：项不存在、数量非法、订单不存在、库存不足、已下架、状态非法、购物车为空、幂等请求处理中、收货地址不存在、优惠券不存在、已领完、重复领取、不可用、未达门槛 |
@@ -535,8 +567,8 @@ go test ./... -race
 ```powershell
 cd scripts
 npm install                                    # 仅首次
-npx ts-node --transpile-only db-init.ts        # 建表（幂等）
-npx ts-node --transpile-only smoke.ts          # 81 项端到端断言（含缓存与失效断言）
+npx ts-node --transpile-only db-init.ts        # 建表（幂等；生产/预发加 --no-seed）
+npx ts-node --transpile-only smoke.ts          # 82 项端到端断言（含缓存与失效断言）
 npx ts-node --transpile-only coupon-test.ts    # 优惠券：领取并发、下单核销、取消退回、停发与幂等（52 项）
 npx ts-node --transpile-only load.ts --concurrency 20 --stock 5   # 并发防超卖
 npx ts-node --transpile-only idem-test.ts                        # 幂等键：并发同 key 只下一单
@@ -547,6 +579,15 @@ npx ts-node --transpile-only address-test.ts                     # 收货地址�
 
 详见 [scripts/README.md](scripts/README.md)。
 
+GitHub Actions 流水线（`.github/workflows/ci.yml`）分 4 个 job：
+
+- Go：`gofmt`、`go vet`、`go build`、`go test -race`；
+- 前端矩阵：`admin`、`mall-web` 各自执行 `npm ci`、`npm run typecheck`、`npm run build`（Node 20）；
+- 测试脚本：`scripts` 执行 `npm ci`、`npm run typecheck`；
+- Compose：`docker compose -f deploy/docker-compose.yml config --quiet` 校验编排文件，并用 `jq empty` 校验 Grafana 看板 JSON。
+
+依赖 MySQL/Redis/RocketMQ 的端到端脚本不在 CI 里运行，仍在本地按本 README 或 [scripts/README.md](scripts/README.md) 执行。
+
 ## 配置覆盖
 
 环境变量优先于 yaml，前缀 `MALL_`、层级用下划线：
@@ -554,6 +595,12 @@ npx ts-node --transpile-only address-test.ts                     # 收货地址�
 ```powershell
 $env:MALL_MYSQL_PASSWORD = "xxxx"
 go run ./cmd/api -config config/config.yaml
+```
+
+可信代理（决定 `c.ClientIP()` 是否接受 `X-Forwarded-For`，只填网关地址/网段）：
+
+```powershell
+$env:MALL_SERVER_TRUSTED_PROXIES = "127.0.0.1,::1"
 ```
 
 缓存熔断也支持覆盖，例如把冷却缩短到 10 秒：
@@ -603,11 +650,14 @@ $env:MALL_RATELIMIT_REGISTER_BURST = "20"
 $env:MALL_RATELIMIT_ORDER_BURST = "50"
 ```
 
-支付回调（模拟网关）：
+支付（模拟网关）：
 
 ```powershell
 $env:MALL_PAYMENT_CALLBACK_SECRET = "your-secret"
 $env:MALL_PAYMENT_MAX_SKEW = "5m"
+# 模拟支付接口只用于本地演示；生产环境启动校验会拒绝 mock_pay_enabled=true
+$env:MALL_PAYMENT_MOCK_PAY_ENABLED = "true"
+$env:MALL_PAYMENT_ENABLED = "true"
 ```
 
 ## 文档
@@ -616,6 +666,7 @@ $env:MALL_PAYMENT_MAX_SKEW = "5m"
 - [admin/README.md](admin/README.md)：管理后台页面、管理员种子、接口与部署说明
 - [mall-web/README.md](mall-web/README.md)：用户商城前端页面、接口、本地开发与部署说明
 - [deploy/nginx/README.md](deploy/nginx/README.md)：Nginx 网关三路径、配置替换与用户商城前端接入
+- [deploy/monitoring/README.md](deploy/monitoring/README.md)：Prometheus + Grafana 监控栈、看板与告警规则
 - [scripts/README.md](scripts/README.md)：测试脚本用法（建表 / 冒烟 / 压测 / 超时验证）
 - [docs/interview.md](docs/interview.md)：设计与面试讲解提纲
 - [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md)：依赖清单与用途

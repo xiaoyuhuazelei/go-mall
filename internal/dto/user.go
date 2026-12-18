@@ -41,7 +41,7 @@ type CreateUserReq struct {
 	Username string `json:"username" binding:"required,min=3,max=32,alphanum"`
 	Password string `json:"password" binding:"required,min=6,max=32"`
 	Nickname string `json:"nickname" binding:"max=32"`
-	Email    string `json:"email" binding:"omitempty,email"`
+	Email    string `json:"email" binding:"omitempty,email,max=64"`
 }
 
 // UserListReq 管理端用户列表查询条件。
@@ -54,13 +54,14 @@ type UserListReq struct {
 }
 
 // UpdateUserStatusReq 启用 / 禁用用户。
+// 使用指针区分「字段没传」与「显式传 0」：0 是合法状态，不能用 required 直接校验 int。
 type UpdateUserStatusReq struct {
-	Status int8 `json:"status" binding:"oneof=0 1"`
+	Status *int8 `json:"status" binding:"required,oneof=0 1"`
 }
 
 // UpdateUserRoleReq 授予 / 撤销管理员角色。
 type UpdateUserRoleReq struct {
-	Role int8 `json:"role" binding:"oneof=0 1"`
+	Role *int8 `json:"role" binding:"required,oneof=0 1"`
 }
 
 // GetUserReq 路径参数。

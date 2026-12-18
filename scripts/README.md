@@ -2,6 +2,10 @@
 
 本目录是接口测试脚本（TypeScript + ts-node），**兼容 Node 14**。
 
+`db-init.ts` 默认按文件名顺序导入 schema/幂等迁移和演示 seed；加 `--no-seed` 可跳过手动导入时的 `004_seed.sql`、`008_admin_seed.sql`，用于已有数据卷的预发/临时库。注意：空 Docker 数据卷首次启动时，MySQL entrypoint 会自动执行挂载目录中的全部 SQL，`--no-seed` 无法影响该过程。该脚本没有 migration version/rollback，不是正式生产迁移工具；生产应使用 goose/golang-migrate/Atlas 等，并使用 migration-only 部署。
+
+CI 在 Node 20 上仅执行 `npm ci && npm run typecheck`；依赖 MySQL/Redis/RocketMQ 的 E2E 需要按本文档在本机启动服务后执行。另外，Compose 演示默认关闭 RocketMQ，超时链路会走扫表兜底；要验证 MQ 消费路径需按根 README 单独启用并配置 broker 广播地址。
+
 ## 环境要求
 
 | 项 | 要求 |
@@ -30,14 +34,20 @@ npx ts-node --transpile-only db-init.ts
 # ④ 冒烟测试：注册→登录→鉴权→分类→商品→缓存→上下架→购物车→下单→支付→发货→确认收货→取消→清理
 npx ts-node --transpile-only smoke.ts
 
-# ⑤ 优惠券：领取并发、下单核销、取消退回、停发与幂等重放
+# ⑤ 多规格 SKU：创建/校验/默认规格/按 SKU 加购下单/取消释放/支付确认/停用/公开与管理端可见性
+npx ts-node --transpile-only sku-test.ts
+
+# ⑥ 优惠券：领取并发、下单核销、取消退回、停发与幂等重放
 npx ts-node --transpile-only coupon-test.ts
 
-# ⑥ 支付回调：签名校验、金额校验、重复回调幂等
+# ⑦ 支付回调：签名校验、金额校验、重复回调幂等
 npx ts-node --transpile-only pay-test.ts
 
-# ⑦ 收货地址：CRUD、默认切换、越权、地址快照
+# ⑧ 收货地址：CRUD、默认切换、越权、地址快照
 npx ts-node --transpile-only address-test.ts
+
+# ⑨ 用户收藏：幂等收藏、并发唯一键、分页、隔离与软删除边界
+npx ts-node --transpile-only favorite-test.ts
 ```
 
 期望最后一行输出：
@@ -46,9 +56,9 @@ npx ts-node --transpile-only address-test.ts
 全部通过：N 项检查
 ```
 
-> N 随脚本演进变化：smoke 当前 81 项、coupon-test 52 项、pay-test 17 项、address-test 24 项。
+> N 随脚本演进变化：smoke 当前 82 项、coupon-test 52 项、pay-test 17 项、address-test 24 项；sku-test、favorite-test 的断言数每次运行结束时打印。
 
-> **管理接口需要管理员角色**。smoke / load / idem-test / pay-test / address-test / coupon-test 会用 `docker exec` 执行
+> **管理接口需要管理员角色**。smoke / sku-test / load / idem-test / pay-test / address-test / coupon-test / favorite-test 会用 `docker exec` 执行
 > `UPDATE users SET role=1 WHERE username='...'` 给自己注册的卖家账号授权（生产由运维执行同样的 SQL）。
 > 所以脚本机器上要能访问 MySQL 容器；容器名/账号密码可用 `--mysql-container`、`--mysql-user`、
 > `--mysql-password`、`--mysql-db` 调整，默认 `mall-mysql` / `root` / `123456` / `mall`。
@@ -70,6 +80,9 @@ npx ts-node --transpile-only smoke.ts --keep-data
 # 指定容器名 / root 密码
 npx ts-node --transpile-only db-init.ts --container mall-mysql --root-password 123456
 
+# 只导入 schema/迁移，不导入演示商品和演示管理员（生产/预发使用）
+npx ts-node --transpile-only db-init.ts --no-seed
+
 # 脚本授予管理员用的 MySQL 连接（默认 mall-mysql / root / 123456 / mall）
 npx ts-node --transpile-only smoke.ts --mysql-container mall-mysql --mysql-password 123456
 ```
@@ -80,12 +93,14 @@ npx ts-node --transpile-only smoke.ts --mysql-container mall-mysql --mysql-passw
 cd scripts
 npm run db:init      # 等价于 npx ts-node --transpile-only db-init.ts
 npm run smoke        # 等价于 npx ts-node --transpile-only smoke.ts
+npm run sku-test     # 多规格 SKU：按规格库存、订单快照、停用与兼容接口
 npm run mq-test      # 等价于 npx ts-node --transpile-only mq-test.ts
 npm run idem-test    # 幂等键：并发同 key 只生成一笔订单
 npm run ratelimit-test  # 限流：burst 之后返回 429
 npm run pay-test     # 支付回调：验签、金额校验、重复回调幂等
 npm run address-test # 收货地址：CRUD、默认切换、越权、地址快照
 npm run coupon-test  # 优惠券：并发领取、下单核销、取消退回、停发与幂等重放
+npm run favorite-test # 用户收藏：幂等、并发唯一键、分页、隔离与软删除边界
 npm run reset -- --yes   # 清库（数据库 + Redis + RocketMQ）
 npm run typecheck    # tsc --noEmit，做完整类型检查
 ```
@@ -153,7 +168,7 @@ npm run load
 压测通过：库存一致，未发生超卖
 ```
 
-> 这个结论来自 `UPDATE products SET stock = stock - ?, locked_stock = locked_stock + ? WHERE stock >= ?` 的单条原子更新，
+> 这个结论来自 `UPDATE product_skus SET stock = stock - ?, locked_stock = locked_stock + ? WHERE id = ? AND status = 1 AND stock >= ?` 的单条原子更新（旧接口商品自动对应默认 SKU），
 > 不是「先查再改」。如果改成先 SELECT 再 UPDATE，把 `--concurrency` 调到 20 就能稳定复现负库存。
 
 ---
@@ -251,7 +266,7 @@ npm run reset -- --yes
 
 | 目标 | 动作 |
 | --- | --- |
-| MySQL | 按 `order_items → orders → cart_items → user_coupons → coupons → user_addresses → products → categories → users` 顺序 `TRUNCATE`（`--keep-users` 保留用户） |
+| MySQL | 按 `order_items → orders → cart_items → user_coupons → coupons → user_addresses → product_skus → products → categories → users` 顺序 `TRUNCATE`（`--keep-users` 保留用户） |
 | Redis | `SCAN` + `UNLINK` 删除 `mall:*`；`--flush-redis` 改为整库 `FLUSHDB` |
 | RocketMQ | 删除业务 topic、`%RETRY%` 重试 topic、消费组 → 重建 topic → 位点重置到当前时间 |
 
@@ -444,3 +459,43 @@ npx ts-node --transpile-only coupon-test.ts
    已支付订单、用户券与券模板会保留（模板已停发，不影响用户端领券列表）；
 2. 需要快速理解规则时，重点看三条 SQL：`coupons.issued_count` 条件更新、`user_coupons` 唯一键、`orders` 事务内的用户券 CAS 核销；
 3. 优惠券测试不依赖 RocketMQ；并发断言用 `Promise.all` 同时发请求。
+
+---
+
+## 十四、用户收藏测试（favorite-test.ts）
+
+覆盖收藏接口的幂等、并发唯一键、分页、用户隔离与商品生命周期边界：
+
+```powershell
+cd scripts
+npx ts-node --transpile-only favorite-test.ts
+```
+
+前置：已执行 `db-init.ts`（会自动导入 `012_user_favorite.sql`）、服务已启动；
+脚本会用 `docker exec` 给卖家授管理员，并创建两个测试买家与四个测试商品。
+
+| 场景 | 预期 |
+| --- | --- |
+| 未登录访问收藏列表 / 收藏 / 状态 / 取消 | 全部 `401 / 10003` |
+| `product_id=0` 或缺少字段 | 全部 `400 / 10001` |
+| 收藏 / 状态查询不存在的商品 | `404 / 30005` |
+| 首次收藏 / 重复收藏 | 成功；数据库只有一行 |
+| 收藏列表 | 返回分页信息、当前商品字段与已下架商品 |
+| 收藏列表顺序 | 新收藏在前（`created_at`、`id` 倒序） |
+| 分页 | `page/size/total` 正确，第二页只返回剩余项 |
+| 8 个并发重复收藏 | 全部成功；数据库只落一行 |
+| 两个用户收藏同一商品 / 互相取消 | 各自列表不受影响 |
+| 取消收藏 / 重复取消 | 成功；状态变为 `false` |
+| 取消后重新收藏 | 生成新的收藏记录 id |
+| 商品软删除后 | 从收藏列表消失，总数减少 |
+| 软删除商品的状态查询 / 再次收藏 | 分别 `404 / 30005` |
+| 取消软删除商品的孤儿收藏 | 幂等成功，返回 `favorited=false` |
+
+说明：
+
+1. `user_favorites` 的 `uk_user_product(user_id, product_id)` 是并发重复收藏的唯一兜底；
+   收藏通过 GORM `OnConflict DoNothing` 幂等插入，取消直接物理删除；
+2. 收藏列表读取商品当前信息，不存价格/名称快照；已下架商品仍保留，软删除商品通过 `JOIN products` 排除；
+3. 商品详情页的 `GET /favorites/:product_id/status` 与 `POST /favorites` 都会检查商品是否仍存在；
+   取消收藏不检查商品，因此可清理商品删除后遗留的收藏记录；
+4. 脚本结束会删除测试商品、分类与收藏记录；测试用户和软删除商品行会保留，避免污染可重复运行。

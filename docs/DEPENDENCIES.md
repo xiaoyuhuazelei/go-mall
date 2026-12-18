@@ -20,3 +20,14 @@
 | 模块 | 用途 |
 | --- | --- |
 | github.com/alicebob/miniredis/v2 | 内存 Redis（含 Lua），单元测试不依赖容器 |
+
+## Docker Compose 部署组件
+
+| 组件 | 镜像版本 | 用途 |
+| --- | --- | --- |
+| MySQL | `mysql:8.0` | 业务数据库 |
+| Redis | `redis:7-alpine` | 缓存、限流、幂等、库存闸门 |
+| RocketMQ | `apache/rocketmq:4.9.7` | 订单超时延迟消息 |
+| Nginx | `nginx:1.27-alpine` | `/admin/`、`/mall/`、`/api/` 统一网关 |
+| Prometheus | `prom/prometheus:v2.54.1` | 抓取两个 app 实例的 `/metrics`，计算告警规则 |
+| Grafana | `grafana/grafana:11.2.0` | 自动加载数据源与 `Mall API Overview` 看板 |

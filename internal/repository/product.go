@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"mall/internal/model"
 	"mall/pkg/database"
@@ -22,6 +23,8 @@ type ProductFilter struct {
 	MaxPrice    *int64
 	Status      *int8
 	OrderBy     string
+	// WithSKUs 管理端列表需要回填 SKU 编辑表单；公开列表不加载，避免无谓放大缓存。
+	WithSKUs bool
 }
 
 // ProductStats 商品概览统计。
@@ -35,16 +38,15 @@ type ProductStats struct {
 type ProductRepository interface {
 	Create(ctx context.Context, product *model.Product) error
 	GetByID(ctx context.Context, id uint64) (*model.Product, error)
+	// LockByID / LockByIDs 用 SELECT ... FOR UPDATE 锁商品行。
+	// 和 SKU 相关的写事务统一先锁商品、再按 id 锁 SKU，避免与订单事务交叉死锁。
+	LockByID(ctx context.Context, id uint64) (*model.Product, error)
+	LockByIDs(ctx context.Context, ids []uint64) ([]model.Product, error)
 	Update(ctx context.Context, id uint64, fields map[string]any) error
 	Delete(ctx context.Context, id uint64) error
 	List(ctx context.Context, filter ProductFilter) ([]model.Product, int64, error)
 	CountByCategoryID(ctx context.Context, categoryID uint64) (int64, error)
 	ListIDsByCategory(ctx context.Context, categoryID uint64) ([]uint64, error)
-	LockStock(ctx context.Context, productID uint64, quantity int) (int64, error)
-	ConfirmStock(ctx context.Context, productID uint64, quantity int) (int64, error)
-	ReleaseStock(ctx context.Context, productID uint64, quantity int) (int64, error)
-	// ListForStockSync 按 id 游标分页取商品，供库存对账全量轮转（只取对账需要的列）。
-	ListForStockSync(ctx context.Context, afterID uint64, limit int) ([]model.Product, error)
 	// Exists 商品是否存在（不含软删除），用于区分「已删除」与「数据不一致」。
 	Exists(ctx context.Context, id uint64) (bool, error)
 	// Stats 商品总数与上下架数量，供管理端概览使用。
@@ -67,11 +69,38 @@ func (r *productRepository) GetByID(ctx context.Context, id uint64) (*model.Prod
 	var product model.Product
 	if err := database.From(ctx, r.db).
 		Preload("Category").
+		Preload("SKUs", func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") }).
 		Where("id = ?", id).
 		First(&product).Error; err != nil {
 		return nil, err
 	}
 	return &product, nil
+}
+
+func (r *productRepository) LockByID(ctx context.Context, id uint64) (*model.Product, error) {
+	var product model.Product
+	if err := database.From(ctx, r.db).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ?", id).
+		First(&product).Error; err != nil {
+		return nil, err
+	}
+	return &product, nil
+}
+
+func (r *productRepository) LockByIDs(ctx context.Context, ids []uint64) ([]model.Product, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var products []model.Product
+	if err := database.From(ctx, r.db).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id IN ?", ids).
+		Order("id ASC").
+		Find(&products).Error; err != nil {
+		return nil, err
+	}
+	return products, nil
 }
 
 func (r *productRepository) Update(ctx context.Context, id uint64, fields map[string]any) error {
@@ -115,12 +144,15 @@ func (r *productRepository) List(ctx context.Context, filter ProductFilter) ([]m
 	}
 
 	var list []model.Product
-	if err := build().
+	query := build().
 		Preload("Category").
 		Order(filter.OrderBy).
 		Offset(filter.Offset).
-		Limit(filter.Limit).
-		Find(&list).Error; err != nil {
+		Limit(filter.Limit)
+	if filter.WithSKUs {
+		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") })
+	}
+	if err := query.Find(&list).Error; err != nil {
 		return nil, 0, err
 	}
 	return list, total, nil
@@ -149,25 +181,6 @@ func (r *productRepository) ListIDsByCategory(ctx context.Context, categoryID ui
 	return ids, nil
 }
 
-// ListForStockSync 按 id 游标分页，一次只取对账要用的列。
-//
-// 用游标而不是 OFFSET：OFFSET 在深分页时要扫描并丢弃前 N 行，
-// 商品多了以后每轮对账都会越跑越慢。取到空页时调用方把游标重置为 0。
-func (r *productRepository) ListForStockSync(ctx context.Context, afterID uint64, limit int) ([]model.Product, error) {
-	var list []model.Product
-	err := database.From(ctx, r.db).
-		Model(&model.Product{}).
-		Select("id", "stock", "status").
-		Where("id > ?", afterID).
-		Order("id ASC").
-		Limit(limit).
-		Find(&list).Error
-	if err != nil {
-		return nil, err
-	}
-	return list, nil
-}
-
 // Exists 商品是否存在（GORM 默认过滤软删除）。
 // 用于区分「商品已被删除，无处可还」与「locked_stock 不一致」两种 0 行影响。
 func (r *productRepository) Exists(ctx context.Context, id uint64) (bool, error) {
@@ -191,45 +204,4 @@ func (r *productRepository) Stats(ctx context.Context) (ProductStats, error) {
 			model.ProductStatusOnShelf, model.ProductStatusOffShelf).
 		Scan(&stats).Error
 	return stats, err
-}
-
-// LockStock 下单锁库存：可售库存 → 锁定库存。
-//
-// 「判断可售是否充足」和「扣减」压成一条 UPDATE，靠 InnoDB 行锁避免超卖。
-// 返回受影响行数，为 0 表示可售库存不足或商品已下架。
-func (r *productRepository) LockStock(ctx context.Context, productID uint64, quantity int) (int64, error) {
-	result := database.From(ctx, r.db).
-		Model(&model.Product{}).
-		Where("id = ? AND status = ? AND stock >= ?", productID, model.ProductStatusOnShelf, quantity).
-		Updates(map[string]any{
-			"stock":        gorm.Expr("stock - ?", quantity),
-			"locked_stock": gorm.Expr("locked_stock + ?", quantity),
-		})
-	return result.RowsAffected, result.Error
-}
-
-// ConfirmStock 支付成功：锁定库存 → 已售（不再动可售库存）。
-// 返回 0 说明锁定库存不足，属于数据异常，调用方应回滚。
-func (r *productRepository) ConfirmStock(ctx context.Context, productID uint64, quantity int) (int64, error) {
-	result := database.From(ctx, r.db).
-		Model(&model.Product{}).
-		Where("id = ? AND locked_stock >= ?", productID, quantity).
-		Updates(map[string]any{
-			"locked_stock": gorm.Expr("locked_stock - ?", quantity),
-			"sales":        gorm.Expr("sales + ?", quantity),
-		})
-	return result.RowsAffected, result.Error
-}
-
-// ReleaseStock 取消 / 超时未支付：锁定库存 → 可售库存。
-// locked_stock >= ? 让重复释放变成 0 行影响，而不是把库存加成负数。
-func (r *productRepository) ReleaseStock(ctx context.Context, productID uint64, quantity int) (int64, error) {
-	result := database.From(ctx, r.db).
-		Model(&model.Product{}).
-		Where("id = ? AND locked_stock >= ?", productID, quantity).
-		Updates(map[string]any{
-			"stock":        gorm.Expr("stock + ?", quantity),
-			"locked_stock": gorm.Expr("locked_stock - ?", quantity),
-		})
-	return result.RowsAffected, result.Error
 }

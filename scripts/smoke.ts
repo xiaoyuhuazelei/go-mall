@@ -449,6 +449,12 @@ async function main(): Promise<void> {
   });
   checkCode(updateCart, 200, 0, "修改购物车数量");
 
+  const updateCartNoop = await api("PUT", `/api/v1/cart/items/${cartItemId}`, {
+    token,
+    body: { quantity: 2 },
+  });
+  checkCode(updateCartNoop, 200, 0, "数量不变时更新购物车仍返回成功");
+
   const cartAfterUpdate = await api("GET", "/api/v1/cart", { token });
   const cartAfterUpdateData = dataOf(cartAfterUpdate);
   check(

@@ -121,7 +121,7 @@ func (ctl *CouponController) AdminUpdateStatus(c *gin.Context) {
 		return
 	}
 
-	if err := ctl.coupons.AdminUpdateStatus(c.Request.Context(), uri.ID, req.Status); err != nil {
+	if err := ctl.coupons.AdminUpdateStatus(c.Request.Context(), uri.ID, *req.Status); err != nil {
 		response.Fail(c, err)
 		return
 	}

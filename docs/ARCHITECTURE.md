@@ -3,12 +3,12 @@
 > 本文是项目的**长期维护文档**：每新增一个功能模块，同步更新对应章节 + 文末的「变更记录」。
 > 快速上手、命令速查见根目录 [README.md](../README.md)；面试讲法见 [interview.md](interview.md)。
 >
-> 最后更新：2026-12-15
+> 最后更新：2026-12-17
 
 ## 1. 项目概览
 
-一个用于面试展示的商城后端：用户 / 分类 / 商品 / 购物车 / 订单 / 收货地址 / 优惠券，覆盖**鉴权、分页、事务、
-缓存一致性、防超卖、订单状态机、订单超时取消、优惠券并发领取与核销**等后端高频考点。
+一个用于面试展示的商城后端：用户 / 分类 / 商品（含多规格 SKU）/ 购物车 / 订单 / 收货地址 / 优惠券 / 收藏，覆盖**鉴权、分页、事务、
+缓存一致性、SKU 级库存与防超卖、订单状态机、订单超时取消、优惠券并发领取与核销、收藏幂等与用户隔离、Prometheus/Grafana 可观测性**等后端高频考点。
 
 设计取向：**正确性优先于炫技**。每个组件先回答"它能带来什么、会引入什么故障"，再决定要不要上。
 典型例子：库存最终一致性方案本来可以用 Redis 预占 + 异步落库，最终选择 MySQL 条件更新 +
@@ -26,12 +26,13 @@ RocketMQ 延迟消息兜底，因为后者少一个"权威"、少一套对账。
 | RocketMQ | 4.9.7 | 订单超时延迟消息（18 档固定延迟） |
 | viper | v1.19 | yaml 配置 + 环境变量覆盖 |
 | zap + lumberjack | v1.27 / v2.2 | 结构化日志与滚动切割 |
-| golang-jwt/v5 | v5.2 | JWT（HS256） |
+| golang-jwt/v5 | v5.3.1 | JWT（HS256） |
 | bcrypt | x/crypto | 密码哈希 |
-| client_golang | v1.19 | Prometheus 指标（自建 registry，不依赖全局注册表） |
+| client_golang | v1.25.0 | Prometheus 指标（自建 registry，不依赖全局注册表） |
 | 管理后台 | Vue 3.4 / Vite 4 / Element Plus 2.8 | `admin/` 独立前端工程，生产 base 为 `/admin/`，构建产物由独立 Nginx 网关托管 |
 | 用户商城前端 | Vue 3.4 / Vite 4 / Pinia / Vue Router / Axios | `mall-web/` 独立前端工程，生产 base 为 `/mall/`，自绘商城视觉，复用既有 C 端接口 |
 | Nginx | 1.27 | 独立网关容器，统一提供 `/admin/`、`/mall/`、`/api/` 三个路径 |
+| Prometheus / Grafana | v2.54.1 / 11.2.0 | Compose 监控栈：抓取 `/metrics`、自动加载数据源/看板与告警规则 |
 
 ## 3. 目录结构与职责
 
@@ -43,7 +44,7 @@ internal/dto            请求/响应结构体与 binding 校验；金额在此�
 internal/repository     数据访问接口 + GORM 实现（只写 SQL，不做业务判断）
 internal/service        业务规则、事务边界、领域错误
 internal/controller     HTTP 参数绑定、调用 service、统一响应封装
-internal/middleware     request_id / 访问日志 / panic 恢复 / CORS / JWT 鉴权 / 限流 / 支付回调验签
+internal/middleware     request_id / 访问日志 / panic 恢复 / CORS / JWT 鉴权 / 账号状态与管理角色校验 / 限流 / 支付回调验签
 internal/router         路由注册与 controller 注入
 pkg/logger              zap 初始化与全局访问
 pkg/errs                业务错误码、BizError、业务码 → HTTP 状态映射
@@ -58,8 +59,8 @@ pkg/pay                 支付回调签名：HMAC-SHA256 计算与校验（时�
 pkg/metrics             Prometheus 指标：registry、collector、/metrics handler
 pkg/ctxdata             从 gin.Context 取 user_id 等上下文值
 pkg/utils               JWT、价格转换等工具
-deploy                  docker-compose、初始化 SQL、RocketMQ 配置与 Nginx 网关配置
-scripts                 db-init / smoke / load / mq-test / idem-test / ratelimit-test / pay-test / address-test / coupon-test（TypeScript + ts-node）
+deploy                  docker-compose、初始化 SQL、RocketMQ 配置、Nginx 网关与 monitoring（Prometheus/Grafana）配置
+scripts                 db-init / smoke / load / mq-test / idem-test / ratelimit-test / pay-test / address-test / coupon-test / favorite-test（TypeScript + ts-node）
 admin                   Vue 3 + TypeScript + Element Plus 管理后台
 mall-web                Vue 3 + TypeScript + Vite + Pinia 用户商城前端
 ```
@@ -80,7 +81,7 @@ mall-web                Vue 3 + TypeScript + Vite + Pinia 用户商城前端
 
 ```text
 HTTP 请求
-  → middleware：RequestID → AccessLog → Recovery → CORS →（需登录时）Auth
+  → middleware：RequestID → AccessLog → Metrics → Recovery → CORS →（需登录时）Auth → RequireActiveUser/RequireAdmin
   → router 匹配
   → controller：Bind + Validate → 调 service → response.OK / response.Fail
   → service：业务校验 → 事务（database.Tx）→ repository
@@ -88,7 +89,7 @@ HTTP 请求
   → 返回 model → controller 转 DTO（隐藏 password、金额转元）
 ```
 
-- `Auth` 中间件解析 JWT，把 `user_id` 写进 `gin.Context`，controller 用 `ctxdata.UserID(c)` 取出；
+- `Auth` 中间件解析 JWT，把 `user_id` 写进 `gin.Context`，controller 用 `ctxdata.UserID(c)` 取出；受保护接口再经 `RequireActiveUser` 查库确认账号仍启用；
 - 所有响应都走 `response.OK/Fail`，保证 `{code,message,data,request_id}` 结构一致；
 - `Recovery` 捕获 panic 转 500，并记录堆栈，避免进程被单个请求打挂。
 
@@ -102,9 +103,9 @@ HTTP 请求
 
 | 段位 | 含义 | 示例 |
 | --- | --- | --- |
-| 1xxxx | 通用 | 10000 内部错误、10001 参数错误、10003 未登录、10004 无权限、10005 限流 |
+| 1xxxx | 通用 | 10000 内部错误、10001 参数错误、10002 资源/路由不存在、10003 未登录、10004 无权限、10005 限流、10006 依赖未就绪（503） |
 | 2xxxx | 用户 / 鉴权 | 20001 用户不存在、20002 用户名已存在、20003 密码错误、20004 token 失效 |
-| 3xxxx | 分类 / 商品 | 30005 商品不存在、30006 价格非法、30007 库存非法、30008 分类层级超限 |
+| 3xxxx | 分类 / 商品 / SKU | 30005 商品不存在、30006 价格非法、30007 库存非法、30008 分类层级超限、30009 SKU 不存在（404）、30010 SKU 停用（400）、30011 SKU 编码重复（409）、30012 SKU 规格重复（409） |
 | 4xxxx | 购物车 / 订单 / 地址 / 优惠券 | 40001 购物车项不存在、40003 订单不存在、40004 库存不足、40005 已下架、40006 状态不允许、40007 购物车为空、40008 幂等请求处理中、40009 收货地址不存在、40010 优惠券不存在、40011 优惠券已领完、40012 重复领取、40013 优惠券不可用、40014 未达门槛 |
 | 5xxxx | 支付回调 | 50001 验签失败（401）、50002 金额与订单不一致（400） |
 
@@ -120,25 +121,29 @@ HTTP 请求
 | --- | --- | --- |
 | `users` | username、password(bcrypt)、email、status | `uk_username`、`uk_email`、`idx_deleted_at` |
 | `categories` | parent_id、name、sort | 软删除；树形（最多 3 级、防环）；删除前校验子分类与商品 |
-| `products` | price(分)、**stock**、**locked_stock**、**sales**、status | `idx_category_id`、`idx_status` |
-| `cart_items` | user_id、product_id、quantity | `uk_user_product`（最左前缀即 user_id） |
+| `products` | price(分)、**stock**、**locked_stock**、**sales**、status | `idx_category_id`、`idx_status`；价格/库存为 SKU 聚合展示字段 |
+| `product_skus` | product_id、sku_code、spec、price(分)、stock、locked_stock、sales、status、is_default | `uk_product_sku_code(product_id,sku_code)`、`uk_product_sku_spec(product_id,spec)`、`idx_product_status` |
+| `cart_items` | user_id、product_id、sku_id、quantity | `uk_user_sku(user_id,sku_id)`（最左前缀即 user_id） |
 | `orders` | order_no、user_id、total_amount、original_amount、discount_amount、user_coupon_id、coupon_title、status、paid_at | `uk_order_no`、`idx_user_status_created`、`idx_status_created` |
-| `order_items` | order_id、product_id、**商品名与单价快照** | `idx_order_id` |
+| `order_items` | order_id、product_id、sku_id、sku_code、sku_spec、**商品名与单价快照** | `idx_order_id` |
 | `coupons` | title、amount(分)、min_order_amount(分)、total_stock、issued_count、start_at、end_at、status | `idx_claim_window(status,start_at,end_at)` |
 | `user_coupons` | user_id、coupon_id、status、order_id、claimed_at、used_at | `uk_user_coupon(user_id,coupon_id)`、`idx_user_status`、`idx_coupon`、`idx_order` |
+| `user_addresses` | user_id、收货人、手机号、省市区、详细地址、is_default | `idx_user_id`、`idx_user_default`；生成列 `default_user_id` 唯一索引保证每用户最多一个默认地址 |
+| `user_favorites` | user_id、product_id、created_at | `uk_user_product(user_id,product_id)`、`idx_product` |
 
-两个可以展开讲的点：
+三个可以展开讲的点：
 
-1. `cart_items` 只建 `(user_id, product_id)` 唯一索引：「按用户查购物车」走最左前缀，再建 `idx_user_id` 是浪费。
+1. `cart_items` 只建 `(user_id, sku_id)` 唯一索引：「按用户查购物车」走最左前缀，再建 `idx_user_id` 是浪费；同一商品不同规格可分别加入购物车。
 2. `orders` 两个联合索引服务两种查询：用户维度 `(user_id,status,created_at)`、系统维度 `(status,created_at)`（超时扫描）。
+3. 默认地址不能靠事务「先清再设」保证唯一：空地址表并发创建仍可能产生两个默认，额外用生成列 `default_user_id` 上的唯一索引兜底；每用户最多 20 条由用户行锁串行化。
 
 ## 8. 核心实现
 
 ### 8.1 鉴权
 
 - 注册：bcrypt 哈希后入库，响应不回传 password；
-- 登录：校验密码 → 签发 JWT（`sub=user_id`，HS256，默认 24h）；
-- 鉴权中间件：解析失败/过期 → 20004 → HTTP 401；
+- 登录：校验密码 → 签发 JWT（自定义 `uid` claim，HS256，默认 24h）；
+- 鉴权中间件：解析失败/过期 → 20004 → HTTP 401；受保护业务接口再经 `RequireActiveUser` 查库确认账号启用；
 - 越权：订单/购物车查询一律带 `user_id` 条件，查不到就是 404，不泄露"存在但不属于你"。
 
 ### 8.2 商品缓存（`pkg/cache` + `internal/service/product.go`）
@@ -150,6 +155,8 @@ key:    mall:product:detail:{id}
 value:  {"expire_at": <unix 秒>, "data": {...}}   ← 逻辑过期信封
 物理 TTL: max(逻辑 TTL * 3, stale_retention)
 ```
+
+详情缓存的数据包含完整 SKU 列表；C4.1 上线后旧的纯商品缓存没有 `skus` 字段，读到时按未命中回源，避免 C 端拿到无法选规格的详情。
 
 读流程：
 
@@ -288,37 +295,44 @@ sequenceDiagram
 > 列表**不加分布式锁**：列表 key 数量多、重建便宜，用 singleflight 合并本进程的并发回源就够了；
 > 详情 key 才值得上跨实例的分布式锁。这是刻意的不对称设计。
 
-### 8.3 库存模型（`locked_stock`）
+### 8.3 SKU 库存模型（`locked_stock`）
 
-库存拆成三个数，语义清晰且支持"先锁后付"：
+库存的权威粒度是 **SKU**（`product_skus`），每个 SKU 独立维护三个数，语义清晰且支持"先锁后付"：
 
 | 字段 | 含义 |
 | --- | --- |
-| `stock` | 可售库存（C 端展示、下单扣减的目标） |
+| `stock` | 可售库存（C 端按 SKU 展示、下单扣减的目标） |
 | `locked_stock` | 已锁定（待支付订单占用） |
 | `sales` | 销量（**只有支付成功才累加**） |
 
-三条条件 UPDATE，判断与修改在同一个原子操作里：
+`products.price / stock / locked_stock / sales` 保留为聚合展示字段，供商品列表、价格筛选/排序和旧客户端使用：
+`price` = 启用 SKU 最低价，`stock` = 启用 SKU 可售库存之和，`locked_stock` / `sales` = 全部 SKU 汇总。
+下单、取消、支付的同一事务内按增量维护聚合字段；后台编辑 SKU 后按最终 SKU 集合重算。
+
+SKU 的三条条件 UPDATE，判断与修改在同一个原子操作里：
 
 ```sql
 -- 下单：可售 → 锁定
-UPDATE products SET stock = stock - ?, locked_stock = locked_stock + ?
+UPDATE product_skus SET stock = stock - ?, locked_stock = locked_stock + ?
  WHERE id = ? AND status = 1 AND stock >= ?;
 
 -- 支付：锁定 → 已售
-UPDATE products SET locked_stock = locked_stock - ?, sales = sales + ?
+UPDATE product_skus SET locked_stock = locked_stock - ?, sales = sales + ?
  WHERE id = ? AND locked_stock >= ?;
 
 -- 取消 / 超时：锁定 → 可售
-UPDATE products SET stock = stock + ?, locked_stock = locked_stock - ?
+UPDATE product_skus SET stock = stock + ?, locked_stock = locked_stock - ?
  WHERE id = ? AND locked_stock >= ?;
 ```
 
-- 返回 0 行：下单 = 库存不足/已下架；取消/超时 = 商品已删除或 `locked_stock` 不足以覆盖本单，
-  记日志后跳过该商品但**照常取消订单**——不凭空回补可售库存（那是人为制造超卖），
-  也不让一个脏商品把取消流程永久卡死（否则扫描每 5s 重试一次、MQ 消息进死信）；
-- 多商品按 `product_id` 升序处理，固定加锁顺序防死锁；
-- 整个下单 = 「锁库存 + 写订单 + 写明细 + 删购物车」一个本地事务。
+- 返回 0 行：下单 = SKU 已停用或库存不足（商品是否上架由先锁商品行后检查）；取消/超时 = SKU 不存在或
+  `locked_stock` 不足以覆盖本单，记日志后跳过该 SKU 但**照常取消订单**——不凭空回补可售库存（那是人为制造超卖），
+  也不让一条脏数据把取消流程永久卡死（否则扫描每 5s 重试一次、MQ 消息进死信）；
+- **固定加锁顺序**：下单先对本次结算的 `cart_items` 行加锁（同一购物车项只能被一笔订单消费），再按 `product_id` 升序锁 `products` 行、
+  按 `sku_id` 升序锁 `product_skus` 行；后台改 SKU 遵守商品→SKU 顺序。这样订单与后台编辑、多个订单之间不会交叉死锁；
+- 整个下单 = 「锁购物车行 + 锁商品行 + 锁 SKU 行 + 锁库存 + 写订单 + 写明细 + 维护商品聚合 + 删购物车」一个本地事务；
+- 旧客户端兼容：创建商品不传 `skus` 时自动生成 `DEFAULT / 默认` SKU；不传 `skus` 的旧 price/stock 更新只作用于
+  「恰好一个启用 SKU」的商品，多 SKU 商品必须传 `skus`；旧 `product_id` 加购落到默认/首个启用 SKU。
 
 ### 8.4 订单状态机
 
@@ -371,13 +385,13 @@ sequenceDiagram
     participant DB as MySQL
 
     C->>S: POST /api/v1/orders
-    S->>DB: BEGIN · LockStock · 写订单/明细 · 删购物车 · COMMIT
+    S->>DB: BEGIN · 锁商品与 SKU 行 · 扣 SKU 库存 · 写订单/明细 · 删购物车 · COMMIT
     S->>MQ: SendDelay(order_id, level)
     Note over S,MQ: 发送失败只打 WARN，不阻塞下单，扫描兜底
     MQ-->>W: 到点投递（30m → level 16）
     W->>DB: UPDATE orders SET status=2 WHERE id=? AND status=0
     alt CAS 成功（真正取消）
-        W->>DB: UPDATE products SET stock=stock+?, locked_stock=locked_stock-?
+        W->>DB: UPDATE product_skus SET stock=stock+?, locked_stock=locked_stock-?
         W->>S: 事务提交后失效商品缓存
     else CAS 失败（已支付 / 已被手动取消）
         W-->>MQ: 确认消费，幂等跳过
@@ -409,8 +423,8 @@ MySQL 的条件 UPDATE 能保证不超卖，但在热点商品上，成千上万
 
 | key | 类型 | 说明 |
 | --- | --- | --- |
-| `mall:stock:avail:{product_id}` | string | 可售数量，对齐 `products.stock` |
-| `mall:stock:reserve:{order_no}` | hash | 本单占用 `product_id → qty`，TTL = `order.timeout + 10m` |
+| `mall:stock:sku:avail:{sku_id}` | string | SKU 可售数量，对齐 `product_skus.stock` |
+| `mall:stock:sku:reserve:{order_no}` | hash | 本单占用 `sku_id → qty`，TTL = `order.timeout + 10m` |
 
 ```mermaid
 sequenceDiagram
@@ -429,10 +443,10 @@ sequenceDiagram
     else 返回 -2 / 执行报错：未预热或 Redis 异常
         R-->>S: -2 / error
         Note over S: fail-open，记 WARN，继续下单
-        S->>DB: 事务：LockStock + 写订单 + 删购物车
+        S->>DB: 事务：按 SKU 锁库存 + 写订单 + 删购物车
     else 返回 0：占用成功
         R-->>S: 0
-        S->>DB: 事务：LockStock + 写订单 + 删购物车
+        S->>DB: 事务：按 SKU 锁库存 + 写订单 + 删购物车
         alt 事务失败（MySQL 判定库存不足 / 并发）
             S->>R: release 回滚令牌（幂等）
         end
@@ -452,7 +466,7 @@ Lua 的关键语义：
 | 场景 | 行为 | 结果 |
 | --- | --- | --- |
 | Redis 不可用 / 脚本报错 | `Acquire` 返回 error，调用方放行 | 多打一次 DB，不少卖 |
-| 闸门 key 未预热 | 返回 `-2`，跳过该商品 | 首轮对账后自动预热 |
+| 闸门 key 未预热 | 返回 `-2`，跳过该 SKU | 首轮对账后自动预热 |
 | 回滚失败 | WARN + 依赖 TTL + 对账 | 令牌过期或对账覆盖 |
 | 事务提交前进程崩溃 | reserve 有 TTL，对账收敛 | 最多短暂少卖 |
 | 运行中 Redis 重启 | key 全丢 → `-2` → 放行 | 退化为纯 MySQL |
@@ -461,14 +475,17 @@ Lua 的关键语义：
 
 ```text
 每 reconcile_interval 跑一页：
-  SELECT id, stock, status FROM products WHERE id > cursor ORDER BY id LIMIT batch
-  MGET 这一页的 avail key
-  与 MySQL 比较：缺失或不等 → SET 为 MySQL 值；下架商品 → DEL
-  cursor = 本页最大 id；空页则 cursor = 0（开始下一轮）
+  SELECT s.id, s.stock, s.status, p.status, p.deleted_at
+    FROM product_skus s LEFT JOIN products p ON p.id = s.product_id
+   WHERE s.id > cursor ORDER BY s.id LIMIT batch
+  MGET 这一页的 SKU avail key
+  与 MySQL 比较：缺失或不等 → SET 为 product_skus.stock
+  商品下架 / 商品软删 / SKU 停用 → DEL
+  cursor = 本页最大 SKU id；空页则 cursor = 0（开始下一轮）
 ```
 
 - 只写 Redis，不写 MySQL，方向单向收敛；
-- 用 id 游标而非 OFFSET，避免深分页；
+- 用 SKU id 游标而非 OFFSET，避免深分页；
 - 启动即跑一轮，兼作预热。
 
 验证方式：
@@ -476,9 +493,9 @@ Lua 的关键语义：
 | 步骤 | 预期 |
 | --- | --- |
 | `load.ts --concurrency 20 --stock 5` | 仍然只有 5 单成功、最终 `stock=0`（闸门 + MySQL 双保险） |
-| `redis-cli GET mall:stock:avail:<id>` | 与 `products.stock` 一致（上架商品） |
+| `redis-cli GET mall:stock:sku:avail:<sku_id>` | 与 `product_skus.stock` 一致（上架商品且启用 SKU） |
 | 停掉 Redis 再下单 | 下单成功，日志出现「库存闸门不可用，直接放行由 MySQL 裁决」 |
-| `redis-cli SET mall:stock:avail:<id> 999` | 一个对账周期内被改回真实值 |
+| `redis-cli SET mall:stock:sku:avail:<sku_id> 999` | 一个对账周期内被改回真实值 |
 | 取消订单后 | `avail` 回补，reserve hash 里的字段被删除 |
 
 已知取舍（面试可直接讲）：
@@ -596,22 +613,23 @@ if tokens >= 1 then tokens = tokens - 1; allowed = 1 end
 | 角色 | 能做 | 路由 |
 | --- | --- | --- |
 | 游客 | 注册、登录、浏览 | `POST /users`、`POST /auth/login`、商品/分类只读 |
-| 普通用户 | 购物车、订单、个人资料 | `authorized` 组 |
+| 普通用户 | 购物车、订单、个人资料 | `authorized` 组（`Auth` + `RequireActiveUser`） |
 | 管理员 | 分类/商品写操作、用户列表与详情 | `admin` 组（`Auth` + `RequireAdmin`） |
 
-**角色不放进 JWT，每次请求查库确认**：管理员被降权或禁用后，旧 token 在过期前仍然有效，
-管理接口就会继续放行；查库换「立即生效」是更划算的取舍。管理员接口调用频率低，一次主键查询可以接受。
+**角色/状态不放进 JWT，受保护请求查库确认**：账号被禁用或管理员被降权后，旧 token 在过期前仍能通过验签；
+`RequireActiveUser` 和 `RequireAdmin` 每次查一次主键，换「禁用/降权立即生效」。这是有状态的取舍，
+比把状态冻结在长期 token 里安全。
 
 **管理员从哪里来**：注册接口永远只创建 `role=0`，没有任何自助提权入口；第一个管理员由运维
 执行 SQL 授予（`deploy/sql/007_user_role.sql` 注释里有语句）。测试脚本用 `docker exec` 做同样的事。
 
-**中间件顺序**：`Auth` 解析 token 写 `user_id` → `RequireAdmin` 按 `user_id` 查库确认角色/状态。
-两者分开而不是合成一个，是因为公开读接口只需要 `Auth`（如未来要区分「我的」）。
+**中间件顺序**：`Auth` 解析 token 写 `user_id` → `RequireActiveUser`（用户业务接口）或 `RequireAdmin`（管理接口）
+按 `user_id` 查库确认账号状态/角色。拆开是为了复用验签，同时让「账号还能否交易」和「是否管理员」各管一件事。
 
 **注册也限流**：`POST /users` 按 IP 令牌桶（默认 5/s、burst 20；burst 要能容纳 `load.ts` 初始化
 N 个测试账号，脚本内部遇 429 会等待重试）。指标 `mall_ratelimit_rejected_total{scope="register"}`。
 
-**已知边界**：只做了两种角色，没有权限点/租户；超管授予仍是 SQL 操作，未做后台用户管理页。
+**已知边界**：只做了两种角色，没有权限点/租户；超管授予仍是 SQL 操作；管理后台已有用户列表/启停/角色接口，但没有独立权限点配置页。
 
 ### 8.11 支付网关回调（Phase 7，模拟网关）
 
@@ -651,7 +669,7 @@ X-Pay-Signature: hex(HMAC-SHA256(secret, timestamp + "." + rawBody))
 把合法重试误报成 `409`。所以输掉 CAS 时先回滚事务、在事务外用新读视图回查：已是已支付就返回 200。
 时间轴上，UPDATE 会等赢得方提交后才返回 `affected=0`，所以这个回查能看到已支付。
 
-**与 `POST /orders/:id/pay` 的关系**：后者是前端「模拟支付」按钮，校验订单归属；回调面向网关，按 `order_no` 查订单、
+**与 `POST /orders/:id/pay` 的关系**：后者是前端「模拟支付」按钮，校验订单归属；只有 `payment.mock_pay_enabled=true` 时才注册，生产环境启动校验强制关闭。回调面向网关，按 `order_no` 查订单、
 不校验归属。两者复用同一个 `confirmStock`（CAS 在各自方法里），保证「已支付才能确认库存」且只确认一次。
 
 **已知边界**：没有 `payments` 流水表、没有退款回调、没有对账任务；真实场景还应落 `trade_no`、做日终对账与重复支付检测。
@@ -663,6 +681,7 @@ X-Pay-Signature: hex(HMAC-SHA256(secret, timestamp + "." + rawBody))
 - 规则：
   - 第一条地址自动默认；`is_default` 只表示「设为默认」的意图，编辑默认地址传 `false` 不会取消默认，避免出现无默认状态；
   - 设置默认在同一事务内先清旧默认（`is_default=0`）再设当前为 1；删除默认地址时，同一事务内把最近更新的一条提升为默认；
+  - 所有写操作先对用户行加 `FOR UPDATE`，串行化同一用户的「数量上限检查」和「默认地址切换」；`013_user_address_default_unique.sql` 再用生成列 `default_user_id` 的唯一索引兜底，历史重复默认会先收敛；
   - 每用户最多 20 条；省市区可选，拼出的单行地址必须 ≤ 200 字（与 `orders.receiver_address` 对齐）；
 - 下单：`POST /orders` 新增可选 `address_id`；传了就用当前用户的地址快照填充 `receiver_*`（请求里的 `receiver_*` 被忽略），不传沿用旧字段；两种都没给返回 `400 / 10001`；
 - 快照 vs 外键：订单保存收货信息副本而不是 `address_id` 外键——地址可能被删除或修改，历史订单必须保留当时的信息，代价是少量冗余；
@@ -728,10 +747,39 @@ UPDATE user_coupons
 
 **已知边界**：不支持分类/商品限制、叠加、指定用户发放、转赠、退款退券与过期任务；管理端不提供编辑/删除。验证脚本 `scripts/coupon-test.ts` 共 52 项，覆盖领取并发、门槛/归属/时间窗校验、订单金额、取消退回、支付后保持已使用、并发用券、停发语义与幂等重放。
 
+### 8.14 用户收藏
+
+**数据与迁移**（`deploy/sql/012_user_favorite.sql`，可重复执行）：
+
+- `user_favorites`：`user_id` 归属、`product_id` 收藏商品、`created_at` 收藏时间；
+- 唯一键 `uk_user_product(user_id, product_id)` 保证同一用户对同一商品最多一条记录，也作为并发重复收藏的最终兜底；
+- 取消收藏直接物理删除；收藏表不保存商品名称/价格/库存快照，列表展示时读取商品当前信息。
+
+**接口**（全部需要登录，`user_id` 从 JWT 上下文取，不接受客户端传入）：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/v1/favorites?page=&size=` | 当前用户收藏分页，默认 `size=10`、上限 100 |
+| POST | `/api/v1/favorites` | 请求体 `{ "product_id": 1 }`，幂等收藏 |
+| GET | `/api/v1/favorites/:product_id/status` | 返回 `{ product_id, favorited }` |
+| DELETE | `/api/v1/favorites/:product_id` | 幂等取消收藏 |
+
+收藏列表项为 `{ id, product_id, product, created_at }`，其中 `product` 复用公开 `ProductResp`（名称、分类、价格、库存、销量、状态等当前值）。前端商品详情页只在登录后单独查询收藏状态，不把用户维度数据放进公共商品详情缓存。
+
+**幂等与生命周期**：
+
+- 收藏通过 GORM `OnConflict DoNothing` 写入，重复或并发请求都返回成功，唯一键保证只落一行；取消按 `(user_id, product_id)` 删除，不存在也返回成功；
+- 新增收藏与状态查询先调用 `ProductRepository.Exists` 校验商品仍然存在（自动排除软删除），不存在返回 `404 / 30005`；取消收藏不校验商品，因此可以清理商品删除后遗留的收藏记录；
+- 列表与总数通过 `JOIN products ... AND products.deleted_at IS NULL` 过滤软删除商品；已下架商品仍保留，前端用“已下架”标记提示，方便用户回来整理；
+- 越权取消只匹配当前用户，不会影响其他用户的收藏；所有收藏列表查询都带 `user_id` 条件；
+- 不缓存收藏列表：它是用户维度的短列表，缓存收益低且失效边界复杂；收藏操作也不触碰商品缓存或库存闸门。
+
+**已知边界**：没有收藏数/热门排行、收藏夹分组、降价提醒和站内信；管理端不提供收藏统计；批量收藏/取消不在本轮范围内。验证脚本 `scripts/favorite-test.ts` 覆盖未登录、参数、重复与并发收藏、分页、跨用户隔离、取消/重新收藏以及软删除边界。
+
 ## 9. 配置体系
 
 - 单一来源：`config/config.yaml`（gitignored，本地真实配置）；模板 `config.example.yaml`；
-- 所有 key 在 `setDefaults` 里注册，因此支持 `MALL_` 前缀的环境变量覆盖（`MALL_MYSQL_HOST` 等）；
+- 所有结构体配置 key 都在 `setDefaults` 注册并显式 `BindEnv`，支持 `MALL_` 前缀的环境变量覆盖；`AllowEmptyEnv` 允许 `MALL_LOG_FILENAME=""` 明确关闭文件日志；
 - 启动期 `validate()` 兜底，配置非法直接失败，不允许"带病启动"（如 `lock_ttl < 2s`、`mq.delay_level > 18`）；
 - 启动日志回显关键生效值（缓存 TTL、抖动、熔断、超时、扫描间隔），避免"改了没生效"。
 
@@ -739,10 +787,10 @@ UPDATE user_coupons
 
 ### 10.1 日志
 
-- zap JSON，`request_id` 贯穿中间件与业务日志；WARN/ERROR 带关键 id（order_id、product_id、cache key）；
+- zap JSON，`request_id` 贯穿中间件与业务日志；WARN/ERROR 带关键 id（order_id、product_id、sku_id、cache key）；
 - 响应头：`X-Request-Id`、`X-Cache`；
 - 启动日志：数据库/Redis/MQ 连接结果、缓存与超时参数、降级状态；
-- 健康检查：`GET /healthz`；
+- 健康检查：`GET /healthz` 仅做 liveness；`GET /readyz` Ping MySQL，依赖不可用返回 503；
 - 级别口径：2xx 访问日志记 debug、4xx 记 warn、5xx 记 error；扫表汇总只在真有取消/失败时记 info，
   单条超时取消与"消息早于预期"记 debug——聚合口径交给指标，不靠日志刷；
 - 第三方 SDK：RocketMQ 客户端日志由 `mq.log_level` 单独控制（默认 `warn`），否则会持续输出
@@ -801,6 +849,15 @@ time() - mall_stock_reconcile_last_success_timestamp
 
 > `/metrics` 不鉴权，只适合内网/本地；对外部署时应放在独立端口或由网关限制来源。
 
+### 10.3 Grafana 看板与告警（D1）
+
+- Compose 增加 `prometheus` 与 `grafana`，端口只绑定 `127.0.0.1:9090` / `127.0.0.1:3000`，不暴露公网；
+- `deploy/monitoring/prometheus/prometheus.yml` 同时抓取 `app1:8080/metrics`、`app2:8080/metrics`（15s），并加载 `alerts.yml`；
+- Grafana 通过 `deploy/monitoring/grafana/provisioning/` 自动配置 Prometheus 数据源（uid `prometheus`）与 `Mall API Overview` 看板，不需要手工导入；
+- 看板覆盖：存活实例、QPS、5xx 比例、P95 延迟、在途请求、下单结果、支付/取消、限流拒绝、缓存命中率、闸门裁决与 Redis 错误、对账（最近成功/修正数/耗时）、MQ 消费与消息速率；
+- 7 条基础告警：实例不可达、5xx 比例 > 5%、P95 > 1s、下单错误 > 3 次/5m、闸门 Redis 错误 > 3 次/5m、对账超过 15m 未成功、MQ 出现错误；
+- 告警规则由 Prometheus 计算，当前通过 `/alerts` 查看状态；**未接 Alertmanager**，因此不会发送邮件/Webhook。对账告警带 `last_success_timestamp > 0` 保护，避免冷启动误报；通知渠道与链路追踪仍是后续工作。
+
 ## 11. 事务
 
 ```go
@@ -817,9 +874,10 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 
 | 脚本 / 命令 | 覆盖内容 | 耗时 |
 | --- | --- | --- |
-| `go test ./...` | 单元测试：幂等键、库存闸门、限流令牌桶（miniredis），分类树/子树展开、支付回调签名、价格与延迟档位等纯函数 | 秒级 |
+| `go test ./...` | 单元测试：幂等键、库存闸门、限流令牌桶（miniredis），分类树/子树展开、SKU 校验/聚合（`product_sku_test.go`）、支付回调签名、价格与延迟档位等纯函数 | 秒级 |
 | `scripts/db-init.ts` | 幂等导入 SQL（可重复执行） | 秒级 |
-| `scripts/smoke.ts` | 81 项端到端断言：鉴权/分页/缓存/购物车/订单/支付/发货/确认收货 | ~10s |
+| `scripts/smoke.ts` | 82 项端到端断言：鉴权/分页/缓存/购物车/订单/支付/发货/确认收货 | ~10s |
+| `scripts/sku-test.ts` | 多规格 SKU：创建/唯一校验/默认规格、按 SKU 加购下单、取消释放、支付销量、停用可见性、旧接口兼容 | ~10s |
 | `scripts/mq-test.ts` | 超时取消、幂等、支付不误取消 | ~2.5min |
 | `scripts/load.ts` | 并发下单防超卖（N 并发抢 M 库存） | 秒级 |
 | `scripts/idem-test.ts` | 幂等键：10 并发同 key 只出 1 单、库存只减 1、重放同 id | 秒级 |
@@ -827,10 +885,24 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 | `scripts/pay-test.ts` | 支付回调：错误签名/过期时间戳/篡改报文 401、金额不一致 400、重复回调幂等、已取消订单 409 | 秒级 |
 | `scripts/address-test.ts` | 收货地址：CRUD、默认切换、越权 404、上限 20、用地址下单快照、删地址不影响历史订单 | 秒级 |
 | `scripts/coupon-test.ts` | 优惠券：52 项断言，覆盖领取并发/重复领取、失效券与越权券、订单金额、取消退回、支付后已使用、并发用券、停发与幂等重放 | 秒级 |
+| `scripts/favorite-test.ts` | 用户收藏：鉴权与参数、收藏/重复收藏幂等、并发唯一键、列表字段与已下架商品、分页、跨用户隔离、取消/重新收藏、软删除边界 | 秒级 |
+
+### 12.1 CI 流水线（D2）
+
+`.github/workflows/ci.yml` 分 4 个 job：
+
+| job | 内容 |
+| --- | --- |
+| `go` | `gofmt -l .`、`go vet ./...`、`go build ./...`、`go test ./... -race -count=1` |
+| `frontend` | 矩阵 `admin` / `mall-web`：Node 20、`npm ci`、`npm run typecheck`、`npm run build` |
+| `scripts` | Node 20、`npm ci`、`npm run typecheck`；只做静态类型检查 |
+| `compose` | `docker compose -f deploy/docker-compose.yml config --quiet`；`jq empty` 校验 Grafana 看板 JSON |
+
+CI 不启动 MySQL/Redis/RocketMQ，因此不会运行端到端脚本；E2E 仍在本机按 `scripts/README.md` 执行。流水线使用 `permissions: contents: read`，并对同一 ref 的旧运行设置 `concurrency` 取消，避免重复推送时浪费 runner。
 
 ## 13. 部署
 
-`deploy/docker-compose.yml` 包含：MySQL、Redis、RocketMQ namesrv + broker、两个 app 实例（验证跨进程缓存一致性）、管理后台与用户商城两个静态资源构建任务（`admin-build`、`mall-build`）和独立 Nginx 网关。
+`deploy/docker-compose.yml` 包含：MySQL、Redis、RocketMQ namesrv + broker、两个 app 实例（验证跨进程缓存一致性）、管理后台与用户商城两个静态资源构建任务（`admin-build`、`mall-build`）、独立 Nginx 网关，以及 Prometheus + Grafana 监控栈。
 
 | 服务 | 端口 | 备注 |
 | --- | --- | --- |
@@ -842,6 +914,8 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 | admin-build | - | 一次性 Node 20 构建任务：生成 `admin/dist` 并写入 `admin-dist` 卷后退出 |
 | mall-build | - | 一次性 Node 20 构建任务：生成 `mall-web/dist` 并写入 `mall-dist` 卷后退出 |
 | nginx | 8088 | 独立网关：统一提供 `/admin/` 管理后台、`/mall/` 用户商城前端、`/api/` 后端三个路径；`/api/` 默认轮询 `app1` / `app2` |
+| prometheus | 127.0.0.1:9090 | 抓取 `app1`/`app2` 的 `/metrics`，加载 `deploy/monitoring/prometheus/alerts.yml` |
+| grafana | 127.0.0.1:3000 | 自动加载 Prometheus 数据源与 `Mall API Overview` 看板，默认 `admin / mall-grafana` |
 
 两个坑（都已在 compose/README 注明）：
 
@@ -853,6 +927,7 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 `admin/` 是独立的 Vue 3 + TypeScript + Element Plus 工程，不参与 Go 模块构建；通过 HTTP 调用 C 端既有接口和新增的管理员读取接口。
 
 - 页面：数据概览、商品、分类、订单、优惠券、用户；
+- SKU 编辑：商品表单用表格维护 SKU 编码、规格、售价、库存、默认标记与启停，支持最多 20 个；商品列表显示默认规格/数量，订单详情展示 SKU 规格与编码快照；
 - 管理员接口：`GET /api/v1/admin/dashboard`、`GET /api/v1/admin/products`、`GET /api/v1/admin/orders`、`GET /api/v1/admin/orders/:id`、`GET /api/v1/admin/coupons`、`POST /api/v1/admin/coupons`、`PATCH /api/v1/admin/coupons/:id/status`；用户状态与角色仍走 `PATCH /api/v1/users/:id/status`、`PATCH /api/v1/users/:id/role`；
 - 权限：新增管理接口全部挂在管理员分组，`RequireAdmin` 每次请求查库校验 `role=1` 和用户状态；前端隐藏操作只是体验优化，不是安全边界；
 - 防护：管理员不能禁用自己，也不能取消自己的管理员角色；
@@ -862,10 +937,12 @@ database.Tx(ctx, db, func(txCtx context.Context) error {
 
 ### 13.2 用户商城前端
 
-`mall-web/` 是独立的 Vue 3 + TypeScript + Vite + Pinia + Vue Router + Axios 工程，不参与 Go 模块构建；调用既有 C 端接口，不新增收藏、修改个人资料等后端能力。详细说明见 [mall-web/README.md](../mall-web/README.md)。
+`mall-web/` 是独立的 Vue 3 + TypeScript + Vite + Pinia + Vue Router + Axios 工程，不参与 Go 模块构建；调用后端 C 端接口，地址、优惠券、收藏等能力已补齐，修改个人资料等能力仍未实现。详细说明见 [mall-web/README.md](../mall-web/README.md)。
 
-- 页面：首页、全部商品（分类/搜索/价格/排序/分页）、商品详情、购物车、确认订单、优惠券、订单列表/详情、收货地址管理、登录注册、个人中心；
-- 接口：商品与分类为公开接口；购物车、订单、地址、优惠券、个人资料需要登录；下单支持 `Idempotency-Key`，网络失败重试时前端复用同一 key；结算页可选 `user_coupon_id`，优惠券页支持领券中心/我的优惠券；
+- 页面：首页、全部商品（分类/搜索/价格/排序/分页）、商品详情、购物车、确认订单、优惠券、我的收藏、订单列表/详情、收货地址管理、登录注册、个人中心；
+- SKU 选择：商品详情按启用 SKU 展示规格按钮，切换后价格/库存/销量同步变化，加购与立即购买传 `sku_id`；购物车、结算页、订单详情显示 SKU 规格，订单明细项以 `sku_id + order_item.id` 作为稳定 key；
+- 收藏：已登录用户在商品详情页看到“收藏/已收藏”按钮，收藏状态单独查询，不放进公共详情缓存；`/favorites` 分页展示商品当前信息，已下架商品带标记，可直接取消收藏；
+- 接口：商品与分类为公开接口；购物车、订单、地址、优惠券、收藏、个人资料需要登录；下单支持 `Idempotency-Key`，网络失败重试时前端复用同一 key；结算页可选 `user_coupon_id`，优惠券页支持领券中心/我的优惠券；
 - 订单列表接口暂不返回商品明细，因此列表展示订单号、状态、金额与收货信息；商品明细在 `GET /orders/:id` 的详情页展示；
 - 视觉：奶油底色 + 朱红/琥珀点缀、衬线标题、自绘商品封面占位图、移动优先底部导航；不使用 Element Plus，避免与管理后台共用外观；
 - 开发：Vite 端口 `5174`，开发服务器使用根路径，`/api` 代理到 `127.0.0.1:8080`；本地 `start-dev` 脚本只让当前进程使用 nvm 的 Node 22.10.0；
@@ -886,14 +963,17 @@ Nginx 不再打进 `admin` 或 `mall-web` 镜像，而是作为独立的 `nginx:
 
 | 项 | 现状 | 计划 |
 | --- | --- | --- |
-| 库存高并发 | Redis 准入闸门 + MySQL 条件更新，闸门故障自动 fail-open | 已落地（2026-12-14）；后续可按商品做热点分级 |
+| 库存高并发 | Redis 准入闸门 + MySQL 条件更新，闸门故障自动 fail-open | 已落地（2026-12-14）；后续可按 SKU 做热点分级 |
+| 多规格 SKU | `product_skus` 独立价格/库存/销量，购物车/订单/闸门/对账均按 `sku_id`；管理后台 SKU 表格与商城规格选择器已接入 | C4.1 后端与 C4.2 前端已完成（2026-12-16），新增 `sku-test.ts`；后续可扩展规格模板/矩阵 |
 | 消息可靠性 | MQ 只做加速，失败降级扫表 | 可加本地消息表保证"必达"，当前不需要 |
 | 幂等 | 订单 CAS + `Idempotency-Key`（Redis 抢占 + 唯一索引兜底） | 支付回调已补签名/时间窗/状态 CAS；取消靠 CAS 天然幂等 |
 | 用户通知 | 超时取消不发通知 | 后续可加站内信/MQ 事件 |
-| 监控 | Prometheus 指标已接入（HTTP/缓存/订单/闸门/对账/MQ） | 可加告警规则与 Grafana 面板 |
+| 监控 | Prometheus 指标 + Grafana 看板 + 7 条告警规则已落地（HTTP/缓存/订单/闸门/对账/MQ） | 已落地（2026-12-16）；后续接 Alertmanager 通知与链路追踪 |
+| CI | Go 检查/单测、前端矩阵 typecheck+build、脚本类型检查、Compose 配置校验 | 已落地（2026-12-16）；依赖外部服务的 E2E 仍本地执行 |
 | 分类 | 树形（邻接表 + 3 级上限 + 防环），商品支持按父分类筛选（含子分类） | 已落地（2026-12-15）；可按需支持多级分类导航 |
 | 支付 | 模拟支付 + 模拟网关回调（HMAC 验签、时间戳防重放、金额核对、重复回调幂等） | 已落地（2026-12-15）；真实场景需支付流水表、退款回调与日终对账 |
-| 用户商城 | 已覆盖浏览/搜索/购物车/结算/地址簿/优惠券/订单/账号；收藏、个人资料编辑及支付后退款未实现 | 如需收藏/资料编辑，先补后端接口与表 |
+| 用户收藏 | `user_favorites` 唯一键保证用户/商品单条收藏，幂等收藏/取消、分页列表、详情页状态和收藏夹页已接入 | 已落地（2026-12-16），新增 `favorite-test.ts`；后续可扩展收藏数/分组/降价提醒 |
+| 用户商城 | 已覆盖浏览/搜索/购物车/结算/地址簿/优惠券/收藏/订单/账号；个人资料编辑及支付后退款未实现 | 如需资料编辑/退款售后，先补后端接口与流程 |
 | 权限 | 用户 / 管理员两级，管理接口实时查库校验，注册只产生普通用户 | 已落地（2026-12-15）；管理后台已覆盖商品/分类/订单/优惠券/用户，可继续扩展细粒度权限点 |
 | 优惠券 | 满减券领取/核销/取消退回，每人每券限领 1 张，停发只阻止新领取 | 已落地（2026-12-15）；不做叠加/分类限制/支付后退款退券/过期任务 |
 
@@ -927,6 +1007,12 @@ Nginx 不再打进 `admin` 或 `mall-web` 镜像，而是作为独立的 `nginx:
 | 2026-12-15 | 订单 | 状态机补全为 0→1→3→4：新增管理员发货 `POST /admin/orders/:id/ship` 与用户确认收货 `POST /orders/:id/confirm`，全部 CAS；管理后台订单页加发货按钮，用户商城加确认收货与状态筛选/徽标，仪表盘统计与销售额纳入已发货/已完成 |
 | 2026-12-15 | 地址簿 | 新增 `user_addresses`（`009_user_address.sql`）与地址 CRUD/默认切换接口；下单支持可选 `address_id` 生成收货快照；mall-web 增加地址管理页与结算地址选择；新增 `address-test.ts`（24 项） |
 | 2026-12-15 | 优惠券 | 新增 `coupons` / `user_coupons`（`010_coupon.sql`）与订单优惠字段；满减券领取（并发限量/每人一张）、下单核销、取消/超时退回；管理端创建/列表/停发，mall-web 领券中心/我的优惠券/结算选券；新增 `coupon-test.ts`（52 项） |
+| 2026-12-16 | 监控 | Compose 增加 Prometheus + Grafana（仅绑定 127.0.0.1）；新增抓取配置、7 条基础告警规则、自动 provisioning 与 `Mall API Overview` 看板；补充 `deploy/monitoring/README.md` |
+| 2026-12-16 | CI | 流水线拆为 Go / frontend 矩阵 / scripts / compose 四个 job；前端增加 Node 20 的 typecheck+build，脚本增加类型检查，Compose 增加配置校验与 Grafana 看板 JSON 校验 |
+| 2026-12-16 | SKU | 新增 `product_skus`（`011_product_sku.sql`）与 SKU 级价格/库存/销量；购物车、订单、库存闸门与对账改用 `sku_id`，商品价格/库存保留为聚合字段；兼容旧 `price`/`stock` 与 `product_id` 加购；新增 `sku-test.ts` |
+| 2026-12-16 | SKU 前端 | 管理后台商品表单改为 SKU 表格（编码/规格/售价/库存/默认/启停，最多 20 个），商品列表显示规格摘要，订单详情显示 SKU 快照；mall-web 商品详情增加规格选择器，购物车/结算/订单展示 SKU 规格，订单项 key 改为 `sku_id + order_item.id` |
+| 2026-12-16 | 用户收藏 | 新增 `user_favorites`（`012_user_favorite.sql`）与收藏列表/收藏/取消/状态接口：唯一键保证幂等，按用户隔离；列表读取当前商品并过滤软删除、保留已下架；mall-web 商品详情增加收藏按钮，新增我的收藏页与个人中心入口；新增 `favorite-test.ts` |
+| 2026-12-17 | 安全/并发 | 受保护接口增加 `RequireActiveUser`，禁用用户旧 token 立即失效；登录失败映射 401；可信代理显式配置 + Nginx 覆盖 XFF；模拟支付接口独立开关，生产强制关闭；购物车/地址簿加用户行锁，下单锁购物车并校验删除行数；地址默认唯一生成列约束（`013_user_address_default_unique.sql`） |
 
 ## 16. 新增功能时的更新清单
 

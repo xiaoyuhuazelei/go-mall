@@ -2,8 +2,11 @@ name: mall
 
 # 两个 app 实例共用同一份环境变量配置（Redis / MySQL 都指向服务名）
 x-app-env: &app-env
-  MALL_APP_ENV: prod
+  # 这份 Compose 是本地演示环境，不是生产编排：禁止直接暴露到局域网/公网。
+  MALL_APP_ENV: dev
   MALL_SERVER_MODE: release
+  # 只信任 Docker 内网网关转发的 X-Forwarded-For；Nginx 会覆盖客户端自带的同名字段。
+  MALL_SERVER_TRUSTED_PROXIES: "172.16.0.0/12"
   MALL_MYSQL_HOST: mysql
   MALL_MYSQL_PORT: "3306"
   MALL_MYSQL_USER: root
@@ -13,7 +16,14 @@ x-app-env: &app-env
   MALL_REDIS_PORT: "6379"
   # 演示用密钥，生产请改为真正的密钥管理
   MALL_JWT_SECRET: "mall-demo-secret-key-please-change"
+  # 商城前台/后端的「模拟支付」按钮；生产必须关闭
+  MALL_PAYMENT_MOCK_PAY_ENABLED: "true"
+  # 让 Go 的 time.Local 与 MySQL 的 +08:00 保持一致
+  TZ: Asia/Shanghai
   MALL_LOG_FILENAME: ""
+  # 监控栈依赖 /metrics；显式打开，避免默认配置被改动后 Prometheus 抓不到数据
+  MALL_METRICS_ENABLED: "true"
+  MALL_METRICS_PATH: /metrics
   # 容器内连 RocketMQ 需要把 broker.conf 的 brokerIP1 改成 host.docker.internal
   # 并重启 broker；本地 go run 场景保持 brokerIP1=127.0.0.1
   MALL_MQ_ENABLED: "false"
@@ -33,7 +43,7 @@ services:
       - --collation-server=utf8mb4_unicode_ci
       - --default-time-zone=+08:00
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     volumes:
       - mall-mysql-data:/var/lib/mysql
       - ./sql:/docker-entrypoint-initdb.d:ro
@@ -49,7 +59,7 @@ services:
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - mall-redis-data:/data
     healthcheck:
@@ -66,7 +76,7 @@ services:
     restart: unless-stopped
     command: sh mqnamesrv
     ports:
-      - "9876:9876"
+      - "127.0.0.1:9876:9876"
 
   broker:
     image: apache/rocketmq:4.9.7
@@ -81,8 +91,8 @@ services:
     environment:
       JAVA_OPT_EXT: "-Xms512m -Xmx512m -Xmn256m"
     ports:
-      - "10911:10911"
-      - "10909:10909"
+      - "127.0.0.1:10911:10911"
+      - "127.0.0.1:10909:10909"
     volumes:
       - ./rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
       - mall-rocketmq-store:/home/rocketmq/store
@@ -101,7 +111,13 @@ services:
         condition: service_healthy
     environment: *app-env
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/readyz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   app2:
     build:
@@ -116,7 +132,13 @@ services:
         condition: service_healthy
     environment: *app-env
     ports:
-      - "8081:8080"
+      - "127.0.0.1:8081:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/readyz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   # 管理后台静态资源构建任务：构建完成即退出，不常驻（生产 base 为 /admin/）
   admin-build:
@@ -137,6 +159,8 @@ services:
       context: ../mall-web
       dockerfile: Dockerfile
       target: builder
+      args:
+        VITE_MOCK_PAY_ENABLED: "${VITE_MOCK_PAY_ENABLED:-true}"
     image: mall-web-builder:local
     container_name: mall-web-build
     command: ["sh", "-c", "rm -rf /out/* && cp -r /app/dist/. /out/"]
@@ -151,15 +175,15 @@ services:
     restart: unless-stopped
     depends_on:
       app1:
-        condition: service_started
+        condition: service_healthy
       app2:
-        condition: service_started
+        condition: service_healthy
       admin-build:
         condition: service_completed_successfully
       mall-build:
         condition: service_completed_successfully
     ports:
-      - "8088:80"
+      - "127.0.0.1:8088:80"
     volumes:
       # 修改配置后执行 nginx -t + nginx -s reload 即可；无需重建镜像
       - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
@@ -172,9 +196,52 @@ services:
       retries: 3
       start_period: 5s
 
+  # ---------------------------------------------------------------- Monitoring
+  # Prometheus 抓取 app1/app2 的 /metrics；Grafana 自动加载数据源与看板。
+  # 两个服务默认只绑定 127.0.0.1，避免把监控端口暴露到局域网。
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: mall-prometheus
+    restart: unless-stopped
+    depends_on:
+      app1:
+        condition: service_healthy
+      app2:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:9090:9090"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - mall-prometheus-data:/prometheus
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: mall-grafana
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-mall-grafana}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - mall-grafana-data:/var/lib/grafana
+
 volumes:
   mall-mysql-data:
   mall-redis-data:
   mall-rocketmq-store:
   admin-dist:
   mall-dist:
+  mall-prometheus-data:
+  mall-grafana-data:

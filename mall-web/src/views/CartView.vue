@@ -30,6 +30,17 @@ const hasUnavailableSelected = computed(
     cart.items.some((item) => !item.available && cart.selectedIds.includes(item.id)),
 )
 
+function cartItemLabel(item: CartItem): string {
+  return item.sku_spec ? `${item.product_name}（${item.sku_spec}）` : item.product_name
+}
+
+function cartItemStateText(item: CartItem): string {
+  if (item.status !== 1) return '商品已下架'
+  if (item.sku_status !== 1) return '规格已停用'
+  if (item.stock < item.quantity) return `库存仅剩 ${item.stock} 件`
+  return `库存 ${item.stock} 件`
+}
+
 // 首次进入以服务端为准；已经有加载中的请求时 cart store 会复用它。
 async function initialize(): Promise<void> {
   await cart.load()
@@ -56,7 +67,7 @@ async function changeQuantity(item: CartItem, quantity: number): Promise<void> {
 }
 
 async function removeItem(item: CartItem): Promise<void> {
-  if (!window.confirm(`确定从购物车移除「${item.product_name}」吗？`)) return
+  if (!window.confirm(`确定从购物车移除「${cartItemLabel(item)}」吗？`)) return
   removingId.value = item.id
   try {
     await cart.remove(item.id)
@@ -163,7 +174,7 @@ onMounted(() => {
                 class="cart-check"
                 :checked="cart.selectedIds.includes(item.id)"
                 :disabled="!item.available"
-                :aria-label="`选择 ${item.product_name}`"
+                :aria-label="`选择 ${cartItemLabel(item)}`"
                 @change="cart.toggle(item.id)"
               />
 
@@ -185,9 +196,8 @@ onMounted(() => {
                 >
                   {{ item.product_name }}
                 </RouterLink>
-                <p class="cart-item__meta">
-                  {{ item.status !== 1 ? '商品已下架' : item.stock < item.quantity ? `库存仅剩 ${item.stock} 件` : `库存 ${item.stock} 件` }}
-                </p>
+                <p v-if="item.sku_spec" class="cart-item__spec">规格：{{ item.sku_spec }}</p>
+                <p class="cart-item__meta">{{ cartItemStateText(item) }}</p>
                 <span class="cart-item__unit">{{ formatPrice(item.price) }} / 件</span>
                 <span v-if="!item.available" class="cart-item__warning">当前不可结算</span>
               </div>
@@ -206,7 +216,7 @@ onMounted(() => {
                   type="button"
                   class="cart-item__remove"
                   :disabled="removingId === item.id"
-                  :aria-label="`移除 ${item.product_name}`"
+                  :aria-label="`移除 ${cartItemLabel(item)}`"
                   @click="removeItem(item)"
                 >
                   <AppIcon name="trash" :size="16" />
@@ -369,6 +379,12 @@ onMounted(() => {
 
 .cart-item__name:hover {
   color: var(--accent);
+}
+
+.cart-item__spec {
+  margin-top: 0.2rem;
+  color: var(--ink-2);
+  font-size: 0.72rem;
 }
 
 .cart-item__meta {

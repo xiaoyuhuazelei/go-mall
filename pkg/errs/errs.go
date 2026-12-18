@@ -34,6 +34,11 @@ const (
 	CodeStockInvalid        Code = 30007
 	// CodeCategoryDepthExceeded 分类层级超过上限（默认 3 级）
 	CodeCategoryDepthExceeded Code = 30008
+	// SKU：编码/规格在同一个商品内唯一
+	CodeSKUNotFound   Code = 30009
+	CodeSKUOffShelf   Code = 30010
+	CodeSKUCodeExists Code = 30011
+	CodeSKUSpecExists Code = 30012
 
 	CodeCartItemNotFound    Code = 40001
 	CodeCartQuantityInvalid Code = 40002
@@ -59,6 +64,9 @@ const (
 	CodePayAmountMismatch Code = 50002
 )
 
+// CodeServiceUnavailable readiness 检查失败时返回 HTTP 503。
+const CodeServiceUnavailable Code = 10006
+
 var defaultMessages = map[Code]string{
 	CodeOK:                    "ok",
 	CodeInternal:              "服务器内部错误",
@@ -80,6 +88,10 @@ var defaultMessages = map[Code]string{
 	CodePriceInvalid:          "价格格式不正确",
 	CodeStockInvalid:          "库存数量不合法",
 	CodeCategoryDepthExceeded: "分类层级不能超过 3 级",
+	CodeSKUNotFound:           "SKU 不存在",
+	CodeSKUOffShelf:           "SKU 已停用",
+	CodeSKUCodeExists:         "SKU 编码已存在",
+	CodeSKUSpecExists:         "SKU 规格已存在",
 	CodePaySignInvalid:        "支付回调验签失败",
 	CodePayAmountMismatch:     "支付金额与订单不一致",
 	CodeCartItemNotFound:      "购物车项不存在",
@@ -100,6 +112,9 @@ var defaultMessages = map[Code]string{
 
 // DefaultMessage 返回错误码的默认文案。
 func DefaultMessage(code Code) string {
+	if code == CodeServiceUnavailable {
+		return "服务暂不可用"
+	}
 	if msg, ok := defaultMessages[code]; ok {
 		return msg
 	}
@@ -160,15 +175,15 @@ func HTTPStatus(code Code) int {
 		return http.StatusNotFound
 	case CodeUserExists:
 		return http.StatusConflict
-	case CodeTokenInvalid:
+	case CodeTokenInvalid, CodePasswordWrong:
 		return http.StatusUnauthorized
 	case CodeUserDisabled:
 		return http.StatusForbidden
-	case CodeCategoryNotFound, CodeProductNotFound:
+	case CodeCategoryNotFound, CodeProductNotFound, CodeSKUNotFound:
 		return http.StatusNotFound
-	case CodeCategoryNameExists:
+	case CodeCategoryNameExists, CodeSKUCodeExists, CodeSKUSpecExists:
 		return http.StatusConflict
-	case CodeCategoryHasChildren, CodeCategoryHasProducts, CodePriceInvalid, CodeStockInvalid, CodeCategoryDepthExceeded:
+	case CodeCategoryHasChildren, CodeCategoryHasProducts, CodePriceInvalid, CodeStockInvalid, CodeCategoryDepthExceeded, CodeSKUOffShelf:
 		return http.StatusBadRequest
 	case CodeCartItemNotFound, CodeOrderNotFound, CodeAddressNotFound, CodeCouponNotFound:
 		return http.StatusNotFound
@@ -184,6 +199,8 @@ func HTTPStatus(code Code) int {
 		return http.StatusBadRequest
 	case CodeTooManyRequests:
 		return http.StatusTooManyRequests
+	case CodeServiceUnavailable:
+		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError
 	}

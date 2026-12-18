@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"mall/internal/model"
 	"mall/pkg/database"
@@ -29,6 +30,8 @@ type UserStats struct {
 type UserRepository interface {
 	Create(ctx context.Context, user *model.User) error
 	GetByID(ctx context.Context, id uint64) (*model.User, error)
+	// LockByID 锁定并返回用户行，供购物车/地址簿等按用户串行化的写事务使用。
+	LockByID(ctx context.Context, id uint64) (*model.User, error)
 	GetByUsername(ctx context.Context, username string) (*model.User, error)
 	List(ctx context.Context, filter UserFilter) ([]model.User, int64, error)
 	UpdateFields(ctx context.Context, id uint64, fields map[string]any) error
@@ -50,6 +53,18 @@ func (r *userRepository) Create(ctx context.Context, user *model.User) error {
 func (r *userRepository) GetByID(ctx context.Context, id uint64) (*model.User, error) {
 	var user model.User
 	if err := database.From(ctx, r.db).Where("id = ?", id).First(&user).Error; err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+
+func (r *userRepository) LockByID(ctx context.Context, id uint64) (*model.User, error) {
+	var user model.User
+	if err := database.From(ctx, r.db).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Select([]string{"id", "status"}).
+		Where("id = ?", id).
+		First(&user).Error; err != nil {
 		return nil, err
 	}
 	return &user, nil

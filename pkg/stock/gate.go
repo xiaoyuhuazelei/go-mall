@@ -20,10 +20,10 @@ import (
 	"mall/pkg/metrics"
 )
 
-// Item 单个商品的占用数量。
+// Item 单个 SKU 的占用数量。
 type Item struct {
-	ProductID uint64
-	Quantity  int
+	SKUID    uint64
+	Quantity int
 }
 
 // ScriptRunner 只暴露 EVAL：复用 cache.Client 的连接池，不额外建 Redis 客户端。
@@ -55,7 +55,7 @@ const (
 )
 
 // acquireScript 原子判定并扣减，同时把占用记到本单的 reserve hash。
-// ARGV: 1=数量 2=product_id 3=reserve TTL（秒）
+// ARGV: 1=数量 2=sku_id 3=reserve TTL（秒）
 const acquireScript = `
 local avail = redis.call('GET', KEYS[1])
 if not avail then
@@ -72,7 +72,7 @@ return 0
 
 // releaseScript 以 reserve hash 为准回滚：没有记录说明已释放过，天然幂等。
 // 返回 -1 表示 avail key 已不存在（只删了 reserve，等待对账把可用量写回）。
-// ARGV: 1=product_id
+// ARGV: 1=sku_id
 const releaseScript = `
 local qty = redis.call('HGET', KEYS[1], ARGV[1])
 if not qty then
@@ -115,7 +115,7 @@ func (g *Gate) Acquire(ctx context.Context, orderNo string, items []Item) (bool,
 			g.rollback(ctx, orderNo, acquired)
 			return false, nil
 		case codeNotWarm:
-			// 未预热：跳过该商品的闸门，交给 MySQL 裁决
+			// 未预热：跳过该 SKU 的闸门，交给 MySQL 裁决
 			g.m.GateDecision("acquire", "skip_unwarmed")
 		default:
 			g.m.GateError("acquire")
@@ -154,45 +154,45 @@ func (g *Gate) Release(ctx context.Context, orderNo string, items []Item) error 
 			// avail key 丢了：不凭空加库存，等对账按 MySQL 值写回
 			g.m.GateDecision("release", "avail_missing")
 			logger.L().Warn("释放库存令牌时 avail key 缺失，等待对账收敛",
-				zap.String("order_no", orderNo), zap.Uint64("product_id", item.ProductID))
+				zap.String("order_no", orderNo), zap.Uint64("sku_id", item.SKUID))
 		}
 	}
 	return firstErr
 }
 
 // Sync 用 MySQL 的权威值覆盖 Redis 可用量（写路径与对账共用）。
-func (g *Gate) Sync(ctx context.Context, productID uint64, stock int64) error {
+func (g *Gate) Sync(ctx context.Context, skuID uint64, stock int64) error {
 	if g == nil {
 		return nil
 	}
 	const script = `return redis.call('SET', KEYS[1], ARGV[1])`
-	err := g.r.Eval(ctx, script, []string{g.availKey(productID)}, stock).Err()
+	err := g.r.Eval(ctx, script, []string{g.availKey(skuID)}, stock).Err()
 	if err != nil {
 		g.m.GateError("sync")
 	}
 	return err
 }
 
-// Drop 删除商品的可售量 key（下架 / 删除时调用）。
-func (g *Gate) Drop(ctx context.Context, productID uint64) error {
+// Drop 删除 SKU 的可售量 key（商品下架 / 删除 / SKU 停用时调用）。
+func (g *Gate) Drop(ctx context.Context, skuID uint64) error {
 	if g == nil {
 		return nil
 	}
 	const script = `return redis.call('DEL', KEYS[1])`
-	err := g.r.Eval(ctx, script, []string{g.availKey(productID)}).Err()
+	err := g.r.Eval(ctx, script, []string{g.availKey(skuID)}).Err()
 	if err != nil {
 		g.m.GateError("drop")
 	}
 	return err
 }
 
-// Avail 读取单个商品在 Redis 中的可用量，found=false 表示未预热。
-func (g *Gate) Avail(ctx context.Context, productID uint64) (int64, bool, error) {
+// Avail 读取单个 SKU 在 Redis 中的可用量，found=false 表示未预热。
+func (g *Gate) Avail(ctx context.Context, skuID uint64) (int64, bool, error) {
 	if g == nil {
 		return 0, false, nil
 	}
 	const script = `return redis.call('GET', KEYS[1])`
-	value, err := g.r.Eval(ctx, script, []string{g.availKey(productID)}).Int64()
+	value, err := g.r.Eval(ctx, script, []string{g.availKey(skuID)}).Int64()
 	if errors.Is(err, redis.Nil) {
 		return 0, false, nil
 	}
@@ -203,15 +203,15 @@ func (g *Gate) Avail(ctx context.Context, productID uint64) (int64, bool, error)
 }
 
 // MGetAvail 批量读取，供对账任务一次拿一页，避免 N 次往返。
-// 返回的 map 不包含未预热的商品。
-func (g *Gate) MGetAvail(ctx context.Context, productIDs []uint64) (map[uint64]int64, error) {
-	result := make(map[uint64]int64, len(productIDs))
-	if g == nil || len(productIDs) == 0 {
+// 返回的 map 不包含未预热的 SKU。
+func (g *Gate) MGetAvail(ctx context.Context, skuIDs []uint64) (map[uint64]int64, error) {
+	result := make(map[uint64]int64, len(skuIDs))
+	if g == nil || len(skuIDs) == 0 {
 		return result, nil
 	}
 
-	keys := make([]string, len(productIDs))
-	for i, id := range productIDs {
+	keys := make([]string, len(skuIDs))
+	for i, id := range skuIDs {
 		keys[i] = g.availKey(id)
 	}
 
@@ -222,16 +222,16 @@ func (g *Gate) MGetAvail(ctx context.Context, productIDs []uint64) (map[uint64]i
 	}
 
 	for i, value := range values {
-		if i >= len(productIDs) || value == nil {
+		if i >= len(skuIDs) || value == nil {
 			continue
 		}
 		switch v := value.(type) {
 		case int64:
-			result[productIDs[i]] = v
+			result[skuIDs[i]] = v
 		case string:
 			n, parseErr := strconv.ParseInt(v, 10, 64)
 			if parseErr == nil {
-				result[productIDs[i]] = n
+				result[skuIDs[i]] = n
 			}
 		}
 	}
@@ -240,16 +240,16 @@ func (g *Gate) MGetAvail(ctx context.Context, productIDs []uint64) (map[uint64]i
 
 func (g *Gate) acquireOne(ctx context.Context, orderNo string, item Item) (int, error) {
 	code, err := g.r.Eval(ctx, acquireScript,
-		[]string{g.availKey(item.ProductID), g.reserveKey(orderNo)},
-		item.Quantity, item.ProductID, int64(g.reserveTTL.Seconds()),
+		[]string{g.availKey(item.SKUID), g.reserveKey(orderNo)},
+		item.Quantity, item.SKUID, int64(g.reserveTTL.Seconds()),
 	).Int()
 	return int(code), err
 }
 
 func (g *Gate) releaseOne(ctx context.Context, orderNo string, item Item) (int, error) {
 	code, err := g.r.Eval(ctx, releaseScript,
-		[]string{g.reserveKey(orderNo), g.availKey(item.ProductID)},
-		item.ProductID,
+		[]string{g.reserveKey(orderNo), g.availKey(item.SKUID)},
+		item.SKUID,
 	).Int()
 	return int(code), err
 }
@@ -266,10 +266,10 @@ func (g *Gate) rollback(ctx context.Context, orderNo string, items []Item) {
 	}
 }
 
-func (g *Gate) availKey(productID uint64) string {
-	return g.keyPrefix + ":stock:avail:" + strconv.FormatUint(productID, 10)
+func (g *Gate) availKey(skuID uint64) string {
+	return g.keyPrefix + ":stock:sku:avail:" + strconv.FormatUint(skuID, 10)
 }
 
 func (g *Gate) reserveKey(orderNo string) string {
-	return g.keyPrefix + ":stock:reserve:" + orderNo
+	return g.keyPrefix + ":stock:sku:reserve:" + orderNo
 }

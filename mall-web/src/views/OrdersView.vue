@@ -17,6 +17,7 @@ import type { Order, OrderQuery, OrderStatus } from '@/types/api'
 import { formatDate, formatPrice } from '@/utils/format'
 
 const PAGE_SIZE = 6
+const mockPayEnabled = import.meta.env.VITE_MOCK_PAY_ENABLED !== 'false'
 
 const route = useRoute()
 const router = useRouter()
@@ -107,6 +108,7 @@ function changeTab(nextStatus: OrderStatus | null): void {
 
 // 支付/取消都先二次确认；操作成功后重新加载当前筛选下的列表。
 async function payOrder(order: Order): Promise<void> {
+  if (!mockPayEnabled) return
   if (!window.confirm(`确认支付 ${formatPrice(order.total_amount)} 吗？当前为演示支付，不会产生真实扣款。`)) {
     return
   }
@@ -259,12 +261,13 @@ watch(
                   {{ cancelingId === order.id ? '取消中…' : '取消订单' }}
                 </button>
                 <button
+                  v-if="mockPayEnabled"
                   type="button"
                   class="btn btn--primary btn--sm"
                   :disabled="payingId === order.id || cancelingId === order.id"
                   @click="payOrder(order)"
                 >
-                  {{ payingId === order.id ? '支付中…' : '立即支付' }}
+                  {{ payingId === order.id ? '支付中…' : '模拟支付' }}
                 </button>
               </template>
               <button

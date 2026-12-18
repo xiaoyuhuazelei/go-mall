@@ -243,11 +243,11 @@ async function submitOrder(): Promise<void> {
     submitError.value = getErrorMessage(err)
     toast.error(submitError.value)
 
-    // 购物车条目不存在/数量非法/库存不足/已下架/购物车为空：刷新真实状态后让用户调整。
+    // 购物车条目不存在、商品/SKU 下架或停用、库存不足、购物车为空：刷新真实状态后让用户调整。
     if (
       err instanceof ApiError &&
       err.code !== undefined &&
-      [40001, 40002, 40004, 40005, 40007].includes(err.code)
+      [30005, 30009, 30010, 40001, 40002, 40004, 40005, 40007].includes(err.code)
     ) {
       await cart.load(true)
       refreshCheckoutItems()
@@ -482,6 +482,7 @@ onMounted(() => {
                   >
                     {{ item.product_name }}
                   </RouterLink>
+                  <p v-if="item.sku_spec" class="checkout-item__spec">规格：{{ item.sku_spec }}</p>
                   <p>{{ formatPrice(item.price) }} × {{ item.quantity }}</p>
                 </div>
                 <strong>{{ formatPrice(item.amount) }}</strong>
@@ -703,6 +704,10 @@ onMounted(() => {
 
 .checkout-item__name:hover {
   color: var(--accent);
+}
+
+.checkout-item__info .checkout-item__spec {
+  color: var(--ink-2);
 }
 
 .checkout-item__info p {

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 /**
- * 商品详情页：加载商品、同分类推荐，处理库存/上下架和购买入口。
- * 立即购买会先加购、只勾选当前商品，再带着它的购物车条目进入结算。
+ * 商品详情页：加载商品、SKU 与同分类推荐，处理规格选择、库存/上下架和购买入口。
+ * 立即购买会先按当前 SKU 加购、只勾选对应购物车条目，再进入结算。
  */
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { favoriteApi } from '@/api/favorites'
 import { getErrorMessage } from '@/api/http'
 import { fetchProduct, fetchProducts } from '@/api/products'
 import AppIcon from '@/components/AppIcon.vue'
@@ -16,7 +17,7 @@ import QuantityStepper from '@/components/QuantityStepper.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useCartStore } from '@/stores/cart'
 import { useToastStore } from '@/stores/toast'
-import type { Product } from '@/types/api'
+import type { Product, ProductSKU } from '@/types/api'
 import { formatPrice, formatSales } from '@/utils/format'
 
 const route = useRoute()
@@ -32,18 +33,122 @@ const error = ref('')
 const notFound = ref(false)
 const quantity = ref(1)
 const busyAction = ref<'cart' | 'buy' | ''>('')
+const selectedSkuId = ref<number | null>(null)
+const favorited = ref(false)
+const favoriteLoading = ref(false)
+const favoriteBusy = ref(false)
+let favoriteSequence = 0
 
-// 数量上限同时受库存和 99 件限制；下架/缺货时整块购买区禁用。
-const maxQuantity = computed(() => Math.max(1, Math.min(99, product.value?.stock ?? 1)))
-const canBuy = computed(() => Boolean(product.value && product.value.status === 1 && product.value.stock > 0))
+const activeSkus = computed<ProductSKU[]>(() =>
+  (product.value?.skus ?? []).filter((sku) => sku.status === 1),
+)
+const selectedSku = computed<ProductSKU | null>(
+  () => (product.value?.skus ?? []).find((sku) => sku.id === selectedSkuId.value) ?? null,
+)
+const displayPrice = computed(() => selectedSku.value?.price ?? product.value?.price ?? '0.00')
+const displaySales = computed(() => selectedSku.value?.sales ?? product.value?.sales ?? 0)
+const displayStock = computed(() => selectedSku.value?.stock ?? product.value?.stock ?? 0)
+
+// 数量上限同时受当前 SKU 库存和 99 件限制；下架/缺货/未选规格时购买区禁用。
+const maxQuantity = computed(() => Math.max(1, Math.min(99, displayStock.value)))
+const canBuy = computed(() =>
+  Boolean(
+    product.value &&
+      product.value.status === 1 &&
+      selectedSku.value &&
+      selectedSku.value.status === 1 &&
+      selectedSku.value.stock > 0,
+  ),
+)
 
 const stockText = computed(() => {
   if (!product.value) return ''
   if (product.value.status !== 1) return '已下架'
-  if (product.value.stock <= 0) return '暂时缺货'
-  if (product.value.stock <= 10) return `仅剩 ${product.value.stock} 件`
-  return `库存 ${product.value.stock} 件`
+  if (activeSkus.value.length === 0) return '暂无可售规格'
+  if (!selectedSku.value) return '请选择规格'
+  if (selectedSku.value.stock <= 0) return '该规格暂时缺货，请切换规格'
+  if (selectedSku.value.stock <= 10) return `仅剩 ${selectedSku.value.stock} 件`
+  return `库存 ${selectedSku.value.stock} 件`
 })
+
+const favoriteButtonText = computed(() => {
+  if (favoriteBusy.value) return favorited.value ? '取消中…' : '收藏中…'
+  if (favoriteLoading.value) return '同步中…'
+  return favorited.value ? '已收藏' : '收藏'
+})
+
+watch(selectedSku, (sku) => {
+  const max = Math.max(1, Math.min(99, sku?.stock ?? 1))
+  if (quantity.value > max) quantity.value = max
+})
+
+function selectSku(skuId: number): void {
+  selectedSkuId.value = skuId
+}
+
+// 收藏状态是用户维度的数据，不进入公共商品详情缓存；登录后再单独查询。
+async function loadFavoriteStatus(productId: number): Promise<void> {
+  const currentSequence = ++favoriteSequence
+  if (!auth.isAuthenticated) {
+    favorited.value = false
+    favoriteLoading.value = false
+    return
+  }
+
+  favoriteLoading.value = true
+  try {
+    const result = await favoriteApi.status(productId)
+    if (currentSequence !== favoriteSequence || product.value?.id !== productId) return
+    favorited.value = result.favorited
+  } catch {
+    if (currentSequence !== favoriteSequence || product.value?.id !== productId) return
+    favorited.value = false
+  } finally {
+    if (currentSequence === favoriteSequence) favoriteLoading.value = false
+  }
+}
+
+async function toggleFavorite(): Promise<void> {
+  if (!product.value || favoriteBusy.value || favoriteLoading.value) return
+  if (!auth.isAuthenticated) {
+    toast.info('登录后就可以收藏喜欢的商品了')
+    await router.push({ name: 'login', query: { redirect: route.fullPath } })
+    return
+  }
+
+  const productId = product.value.id
+  favoriteBusy.value = true
+  try {
+    const result = favorited.value
+      ? await favoriteApi.remove(productId)
+      : await favoriteApi.add(productId)
+    if (product.value?.id !== productId) return
+    favorited.value = result.favorited
+    toast.success(result.favorited ? '已收藏，方便下次回来看看' : '已取消收藏')
+  } catch (err) {
+    if (product.value?.id === productId) {
+      toast.error(getErrorMessage(err))
+    }
+  } finally {
+    favoriteBusy.value = false
+  }
+}
+
+// 从登录页回到当前商品或退出登录时，同步收藏按钮状态。
+watch(
+  () => auth.isAuthenticated,
+  (authenticated) => {
+    if (!authenticated) {
+      favoriteSequence += 1
+      favorited.value = false
+      favoriteLoading.value = false
+      return
+    }
+    if (product.value) {
+      void loadFavoriteStatus(product.value.id)
+    }
+  },
+)
 
 // 推荐商品只是增强信息，失败时静默为空，不影响主商品展示和购买。
 async function loadRelated(currentProduct: Product): Promise<void> {
@@ -67,6 +172,11 @@ async function load(): Promise<void> {
   error.value = ''
   notFound.value = false
   product.value = null
+  selectedSkuId.value = null
+  favoriteSequence += 1
+  favorited.value = false
+  favoriteLoading.value = false
+  favoriteBusy.value = false
   related.value = []
 
   if (!Number.isInteger(id) || id <= 0) {
@@ -79,6 +189,13 @@ async function load(): Promise<void> {
     const detail = await fetchProduct(id)
     product.value = detail
     quantity.value = 1
+    const skus = detail.skus ?? []
+    const preferred =
+      skus.find((sku) => sku.id === detail.default_sku_id) ??
+      skus.find((sku) => sku.status === 1 && sku.is_default) ??
+      skus.find((sku) => sku.status === 1)
+    selectedSkuId.value = preferred?.id ?? null
+    void loadFavoriteStatus(detail.id)
     void loadRelated(detail)
   } catch (err) {
     // 当前商品接口以业务错误表示「不存在」，与网络/服务器错误区分展示。
@@ -95,7 +212,8 @@ async function load(): Promise<void> {
 
 async function handleAdd(buyNow: boolean): Promise<void> {
   if (!product.value) return
-  if (!canBuy.value) {
+  const sku = selectedSku.value
+  if (!sku || !canBuy.value) {
     toast.error(stockText.value || '这件好物暂时无法购买')
     return
   }
@@ -108,7 +226,7 @@ async function handleAdd(buyNow: boolean): Promise<void> {
 
   busyAction.value = buyNow ? 'buy' : 'cart'
   try {
-    const item = await cart.add(product.value.id, quantity.value)
+    const item = await cart.add(sku.id, quantity.value)
     if (buyNow) {
       cart.selectOnly([item.id])
       await router.push({ name: 'checkout', query: { items: String(item.id) } })
@@ -198,18 +316,48 @@ watch(
               <span class="detail-tag detail-tag--category">{{ product.category_name || '精选' }}</span>
               <span v-if="product.status === 1" class="detail-tag">在售</span>
               <span v-else class="detail-tag detail-tag--off">已下架</span>
+              <button
+                type="button"
+                class="detail-favorite"
+                :class="{ 'is-active': favorited }"
+                :disabled="favoriteBusy || favoriteLoading"
+                :aria-pressed="favorited"
+                @click="toggleFavorite"
+              >
+                <AppIcon name="heart" :size="17" />
+                <span>{{ favoriteButtonText }}</span>
+              </button>
             </div>
 
             <h1>{{ product.name }}</h1>
             <p class="detail-desc">{{ product.description || '一件认真挑选的日常好物。' }}</p>
 
+            <div v-if="activeSkus.length > 0" class="sku-selector">
+              <span class="sku-selector__label">规格</span>
+              <div class="sku-options" role="group" aria-label="选择规格">
+                <button
+                  v-for="sku in activeSkus"
+                  :key="sku.id"
+                  type="button"
+                  class="sku-option"
+                  :class="{ 'is-active': sku.id === selectedSkuId, 'is-empty': sku.stock <= 0 }"
+                  :disabled="sku.stock <= 0"
+                  :aria-pressed="sku.id === selectedSkuId"
+                  @click="selectSku(sku.id)"
+                >
+                  {{ sku.spec || sku.sku_code }}
+                  <small v-if="sku.stock <= 0">缺货</small>
+                </button>
+              </div>
+            </div>
+
             <div class="detail-price-row">
-              <div class="detail-price">{{ formatPrice(product.price) }}</div>
-              <div class="detail-sales">已售 {{ formatSales(product.sales) }} 件</div>
+              <div class="detail-price">{{ formatPrice(displayPrice) }}</div>
+              <div class="detail-sales">已售 {{ formatSales(displaySales) }} 件</div>
             </div>
 
             <div class="detail-availability">
-              <span class="detail-availability__dot" :class="{ 'is-low': canBuy && product.stock <= 10 }"></span>
+              <span class="detail-availability__dot" :class="{ 'is-low': canBuy && displayStock <= 10 }"></span>
               {{ stockText }}
               <span v-if="canBuy" class="detail-availability__divider">·</span>
               <span v-if="canBuy">现在下单，库存实时锁定</span>
@@ -270,8 +418,8 @@ watch(
           <div class="detail-story__facts">
             <div><span>商品编号</span><strong>#{{ String(product.id).padStart(4, '0') }}</strong></div>
             <div><span>所属分类</span><strong>{{ product.category_name || '精选' }}</strong></div>
-            <div><span>当前库存</span><strong>{{ product.stock }} 件</strong></div>
-            <div><span>累计售出</span><strong>{{ formatSales(product.sales) }} 件</strong></div>
+            <div><span>当前库存</span><strong>{{ displayStock }} 件</strong></div>
+            <div><span>累计售出</span><strong>{{ formatSales(displaySales) }} 件</strong></div>
           </div>
         </section>
 
@@ -367,6 +515,47 @@ watch(
   gap: 0.45rem;
 }
 
+.detail-favorite {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  min-height: 2.1rem;
+  margin-left: auto;
+  padding: 0.35rem 0.78rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--ink-2);
+  background: rgba(255, 253, 248, 0.65);
+  font-family: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-color 0.2s ease,
+    background 0.2s ease,
+    color 0.2s ease;
+}
+
+.detail-favorite:hover:not(:disabled) {
+  border-color: rgba(217, 72, 15, 0.35);
+  color: var(--accent-deep);
+}
+
+.detail-favorite.is-active {
+  border-color: var(--accent);
+  color: var(--accent-deep);
+  background: var(--accent-soft);
+}
+
+.detail-favorite.is-active :deep(svg) {
+  fill: currentColor;
+}
+
+.detail-favorite:disabled {
+  opacity: 0.68;
+  cursor: wait;
+}
+
 .detail-tag {
   padding: 0.33rem 0.68rem;
   border: 1px solid var(--line);
@@ -401,6 +590,68 @@ watch(
   color: var(--ink-2);
   font-size: 0.92rem;
   line-height: 1.9;
+}
+
+.sku-selector {
+  margin-top: 1.15rem;
+}
+
+.sku-selector__label {
+  display: block;
+  color: var(--ink-2);
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.sku-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  margin-top: 0.5rem;
+}
+
+.sku-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 2.25rem;
+  padding: 0.45rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--ink-2);
+  background: rgba(255, 253, 248, 0.65);
+  font-family: inherit;
+  font-size: 0.76rem;
+  line-height: 1.3;
+  cursor: pointer;
+  transition:
+    border-color 0.2s ease,
+    background 0.2s ease,
+    color 0.2s ease;
+}
+
+.sku-option:hover:not(:disabled) {
+  border-color: rgba(217, 72, 15, 0.35);
+  color: var(--accent-deep);
+}
+
+.sku-option.is-active {
+  border-color: var(--accent);
+  color: var(--accent-deep);
+  background: var(--accent-soft);
+  font-weight: 700;
+}
+
+.sku-option:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  text-decoration: line-through;
+}
+
+.sku-option small {
+  color: var(--ink-3);
+  font-size: 0.65rem;
+  font-weight: 500;
 }
 
 .detail-price-row {

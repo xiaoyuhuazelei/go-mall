@@ -167,9 +167,10 @@ func run() error {
 
 	categoryRepo := repository.NewCategoryRepository(db)
 	productRepo := repository.NewProductRepository(db)
+	skuRepo := repository.NewSKURepository(db)
 
 	categorySvc := service.NewCategoryService(categoryRepo, productRepo, cacheClient)
-	productSvc := service.NewProductService(productRepo, categoryRepo, cacheClient, gate)
+	productSvc := service.NewProductService(db, productRepo, skuRepo, categoryRepo, cacheClient, gate)
 
 	categoryCtl := controller.NewCategoryController(categorySvc)
 	productCtl := controller.NewProductController(productSvc, metricsReg)
@@ -178,6 +179,7 @@ func run() error {
 	orderRepo := repository.NewOrderRepository(db)
 	addressRepo := repository.NewAddressRepository(db)
 	couponRepo := repository.NewCouponRepository(db)
+	favoriteRepo := repository.NewFavoriteRepository(db)
 
 	// RocketMQ 生产者：只做加速，启动失败不阻塞，订单超时自动降级为扫表
 	// 先把 SDK 自身日志调到 warn，否则会持续刷 "update offset to broker success"
@@ -198,7 +200,7 @@ func run() error {
 		}
 	}
 
-	cartSvc := service.NewCartService(cartRepo, productRepo)
+	cartSvc := service.NewCartService(db, cartRepo, productRepo, skuRepo, userRepo)
 	// 幂等键：与闸门同样 fail-open，Redis 不可用时靠 orders.uk_user_idem 兜底
 	idemStore := idem.New(cacheClient, cfg.Redis.KeyPrefix,
 		cfg.Order.IdempotencyTTL, cfg.Order.IdempotencyLockTTL,
@@ -209,7 +211,7 @@ func run() error {
 			zap.Duration("lock_ttl", cfg.Order.IdempotencyLockTTL),
 		)
 	}
-	orderSvc := service.NewOrderService(db, orderRepo, cartRepo, productRepo, addressRepo, couponRepo, service.OrderServiceConfig{
+	orderSvc := service.NewOrderService(db, orderRepo, cartRepo, productRepo, skuRepo, addressRepo, couponRepo, service.OrderServiceConfig{
 		Cache:   cacheClient,
 		MQ:      orderProducer,
 		Gate:    gate,
@@ -218,11 +220,14 @@ func run() error {
 		Metrics: metricsReg,
 	})
 
-	addressSvc := service.NewAddressService(db, addressRepo)
+	addressSvc := service.NewAddressService(db, addressRepo, userRepo)
 	addressCtl := controller.NewAddressController(addressSvc)
 
 	couponSvc := service.NewCouponService(db, couponRepo)
 	couponCtl := controller.NewCouponController(couponSvc)
+
+	favoriteSvc := service.NewFavoriteService(favoriteRepo, productRepo)
+	favoriteCtl := controller.NewFavoriteController(favoriteSvc)
 
 	cartCtl := controller.NewCartController(cartSvc)
 	orderCtl := controller.NewOrderController(orderSvc)
@@ -244,8 +249,10 @@ func run() error {
 			orderConsumer = nil
 		} else if err := orderConsumer.Start(); err != nil {
 			logger.L().Warn("RocketMQ 消费者启动失败，订单超时降级为扫表", zap.Error(err))
+			_ = orderConsumer.Shutdown()
 			orderConsumer = nil
 		} else {
+			orderSvc.MarkMQConsumerReady()
 			logger.L().Info("RocketMQ 消费者已启动", zap.String("group", cfg.MQ.ConsumerGroup))
 		}
 	}
@@ -257,7 +264,7 @@ func run() error {
 	)
 	// 库存对账：把 Redis 门槛单向收敛到 MySQL 权威值；闸门未启用时不跑
 	reconcile := service.NewStockReconcileTask(
-		productRepo, gate, cfg.Stock.ReconcileInterval, cfg.Stock.ReconcileBatch, metricsReg,
+		skuRepo, gate, cfg.Stock.ReconcileInterval, cfg.Stock.ReconcileBatch, metricsReg,
 	)
 
 	taskCtx, stopTask := context.WithCancel(context.Background())
@@ -284,6 +291,9 @@ func run() error {
 	// 7. HTTP
 	gin.SetMode(cfg.Server.Mode)
 	engine := gin.New()
+	if err := engine.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
+		return fmt.Errorf("配置可信代理失败: %w", err)
+	}
 
 	// 限流：登录按 IP、下单按用户；Redis 不可用时中间件 fail-open
 	var limiter *ratelimit.Limiter
@@ -306,10 +316,12 @@ func run() error {
 		Orders:     orderCtl,
 		Addresses:  addressCtl,
 		Coupons:    couponCtl,
+		Favorites:  favoriteCtl,
 		Dashboard:  dashboardCtl,
 	}, tokenManager, router.Options{
 		Metrics:        metricsReg,
 		MetricsPath:    cfg.Metrics.Path,
+		ReadinessCheck: sqlDB.PingContext,
 		Users:          userRepo,
 		Limiter:        limiter,
 		LoginLimit:     ratelimit.Rule{Rate: cfg.RateLimit.LoginRate, Burst: cfg.RateLimit.LoginBurst},
@@ -317,13 +329,17 @@ func run() error {
 		OrderLimit:     ratelimit.Rule{Rate: cfg.RateLimit.OrderRate, Burst: cfg.RateLimit.OrderBurst},
 		PaymentSecret:  paymentSecret,
 		PaymentMaxSkew: cfg.Payment.MaxSkew,
+		MockPay:        cfg.Payment.Enabled && cfg.Payment.MockPayEnabled,
 	})
 
 	srv := &http.Server{
-		Addr:         cfg.Server.Addr,
-		Handler:      engine,
-		ReadTimeout:  cfg.Server.ReadTimeout,
-		WriteTimeout: cfg.Server.WriteTimeout,
+		Addr:              cfg.Server.Addr,
+		Handler:           engine,
+		ReadTimeout:       cfg.Server.ReadTimeout,
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout,
+		WriteTimeout:      cfg.Server.WriteTimeout,
+		IdleTimeout:       cfg.Server.IdleTimeout,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	errCh := make(chan error, 1)

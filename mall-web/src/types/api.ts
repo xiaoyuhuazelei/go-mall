@@ -59,6 +59,17 @@ export interface CategoryNode {
   children: CategoryNode[]
 }
 
+export interface ProductSKU {
+  id: number
+  sku_code: string
+  spec: string
+  price: string
+  stock: number
+  sales: number
+  status: ProductStatus
+  is_default: boolean
+}
+
 export interface Product {
   id: number
   category_id: number
@@ -70,7 +81,21 @@ export interface Product {
   sales: number
   cover_url: string
   status: ProductStatus
+  skus?: ProductSKU[]
+  default_sku_id?: number
   created_at: string
+}
+
+export interface FavoriteItem {
+  id: number
+  product_id: number
+  product: Product
+  created_at: string
+}
+
+export interface FavoriteStatus {
+  product_id: number
+  favorited: boolean
 }
 
 export type ProductSort = 'created_at' | 'price' | 'sales'
@@ -89,18 +114,26 @@ export interface ProductQuery {
 export interface CartItem {
   id: number
   product_id: number
+  sku_id: number
+  sku_code: string
+  sku_spec: string
   product_name: string
   price: string
   quantity: number
   amount: string
   stock: number
   status: ProductStatus
+  sku_status: ProductStatus
   available: boolean
   created_at: string
 }
 
 export interface OrderItem {
+  id: number
   product_id: number
+  sku_id: number
+  sku_code: string
+  sku_spec: string
   product_name: string
   price: string
   quantity: number

@@ -45,9 +45,13 @@ type AdminOrderListReq struct {
 	UserID  *uint64 `form:"user_id"`
 }
 
-// OrderItemResp 订单明细。
+// OrderItemResp 订单明细。sku_* 是下单时的快照，商品后续改名或调价不影响历史订单。
 type OrderItemResp struct {
+	ID          uint64 `json:"id"`
 	ProductID   uint64 `json:"product_id"`
+	SKUID       uint64 `json:"sku_id"`
+	SKUCode     string `json:"sku_code"`
+	SKUSpec     string `json:"sku_spec"`
 	ProductName string `json:"product_name"`
 	Price       string `json:"price"`
 	Quantity    int    `json:"quantity"`
@@ -82,7 +86,11 @@ func NewOrderResp(order *model.Order) OrderResp {
 	for i := range order.Items {
 		item := order.Items[i]
 		items = append(items, OrderItemResp{
+			ID:          item.ID,
 			ProductID:   item.ProductID,
+			SKUID:       item.SKUID,
+			SKUCode:     item.SKUCode,
+			SKUSpec:     item.SKUSpec,
 			ProductName: item.ProductName,
 			Price:       utils.FormatPrice(item.Price),
 			Quantity:    item.Quantity,

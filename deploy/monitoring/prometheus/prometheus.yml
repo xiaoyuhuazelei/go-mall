@@ -1,0 +1,30 @@
+# Prometheus 配置：抓取两个 app 实例的 /metrics，并加载本地告警规则。
+# 容器内由 Docker Compose 的服务名解析 app1 / app2；本文件只服务于 Compose 监控栈。
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: mall-local
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: mall-api
+    metrics_path: /metrics
+    scheme: http
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["app1:8080"]
+        labels:
+          service: mall-api
+          instance_name: app1
+      - targets: ["app2:8080"]
+        labels:
+          service: mall-api
+          instance_name: app2
+
+  # Prometheus 自监控；排查抓取任务本身是否正常。
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

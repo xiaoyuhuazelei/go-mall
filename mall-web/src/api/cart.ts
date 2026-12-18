@@ -8,11 +8,11 @@ export const cartApi = {
   list() {
     return request<CartItem[]>({ url: '/cart', method: 'get' })
   },
-  add(productId: number, quantity: number) {
+  add(skuId: number, quantity: number) {
     return request<CartItem>({
       url: '/cart/items',
       method: 'post',
-      data: { product_id: productId, quantity },
+      data: { sku_id: skuId, quantity },
     })
   },
   updateQuantity(id: number, quantity: number) {

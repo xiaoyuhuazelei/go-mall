@@ -20,8 +20,8 @@ func Metrics(m *metrics.Metrics) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		m.IncInFlight()
+		defer m.DecInFlight()
 		c.Next()
-		m.DecInFlight()
 
 		route := c.FullPath()
 		if route == "" {

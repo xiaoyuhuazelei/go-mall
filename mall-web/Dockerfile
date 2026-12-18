@@ -4,6 +4,9 @@
 # Nginx 不在这个镜像里；独立网关由 deploy/nginx 下的配置和 nginx 服务提供。
 FROM node:20-alpine AS builder
 
+ARG VITE_MOCK_PAY_ENABLED=false
+ENV VITE_MOCK_PAY_ENABLED=${VITE_MOCK_PAY_ENABLED}
+
 WORKDIR /app
 
 # 优先使用 lockfile；新工程尚未生成 lockfile 时退化为 npm install。

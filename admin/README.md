@@ -8,13 +8,15 @@
 
 - 登录：仅 `role=1` 的管理员可以进入，普通用户即使登录成功也会被前端和接口双重拒绝
 - 数据概览：用户/商品/订单统计、销售额、今日数据、订单状态分布、最近订单、快捷入口
-- 商品管理：关键词/分类/状态筛选，价格与库存展示，新增、编辑、上下架、删除
+- 商品管理：关键词/分类/状态筛选，聚合起售价与可售库存展示，新增、编辑、上下架、删除；商品表单维护 SKU 表格（编码、规格、售价、库存、默认、启停，最多 20 个）
 - 分类管理：最多 3 级分类树，新增、编辑、移动父分类、启停、删除
-- 订单管理：订单列表、状态筛选（待支付/已支付/已发货/已完成/已取消）、发货、详情抽屉、商品快照明细，详情展示优惠券冲抵
+- 订单管理：订单列表、状态筛选（待支付/已支付/已发货/已完成/已取消）、发货、详情抽屉、商品快照明细（含 SKU 规格/编码），详情展示优惠券冲抵
 - 优惠券管理：优惠券列表、关键词/启用状态筛选，创建满减券（面额、门槛、总量、领取时间窗），停发/恢复发放；停发只阻止新领取，已领取的券仍可使用
 - 用户管理：用户筛选、启用/禁用、授予/取消管理员角色
 - 防护：当前登录管理员不能在界面上禁用或降级自己，后端同样做保护
 - 会话：token 存 `localStorage`，401 自动清理并跳转登录页
+
+> 商品列表的售价/库存是 SKU 聚合值；编辑弹窗按 SKU 表格提交，至少保留一个启用规格，默认 SKU 必须启用。
 
 ## 环境要求
 
@@ -114,7 +116,7 @@ npm.cmd run preview    # 预览 dist/（默认路径 /admin/）
 | --- | --- | --- |
 | 登录 | `/login` | `POST /api/v1/auth/login`、`GET /api/v1/profile` |
 | 数据概览 | `/dashboard` | `GET /api/v1/admin/dashboard` |
-| 商品管理 | `/products` | `GET /api/v1/admin/products`，商品 CRUD、`PATCH /api/v1/products/:id/status` |
+| 商品管理 | `/products` | `GET /api/v1/admin/products`（返回全部 SKU），商品 CRUD（创建/更新传 `skus`）、`PATCH /api/v1/products/:id/status` |
 | 分类管理 | `/categories` | `GET /api/v1/categories/tree`，分类 CRUD |
 | 订单管理 | `/orders` | `GET /api/v1/admin/orders`、`GET /api/v1/admin/orders/:id`、`POST /api/v1/admin/orders/:id/ship` |
 | 优惠券管理 | `/coupons` | `GET /api/v1/admin/coupons`、`POST /api/v1/admin/coupons`、`PATCH /api/v1/admin/coupons/:id/status` |
@@ -127,6 +129,8 @@ npm.cmd run preview    # 预览 dist/（默认路径 /admin/）
 ```bash
 npm run build
 ```
+
+CI 会在 Node 20 上执行 `npm ci`、`npm run typecheck` 和 `npm run build`；本地构建仍只需要 Node 18.18+。
 
 `vite build` 产物在 `dist/`，是纯静态文件，生产构建默认使用 `/admin/` 作为 base。管理后台不再把 Nginx 打进自己的镜像，也不作为常驻容器运行。Compose 中的部署链路是：
 
@@ -144,7 +148,7 @@ docker rm -f mall-admin
 启动/更新完整栈：
 
 ```powershell
-cd E:\wxworkspace\mall
+# 在仓库根目录执行
 docker compose -f deploy/docker-compose.yml up -d --build --remove-orphans
 ```
 

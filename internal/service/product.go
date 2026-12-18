@@ -18,6 +18,7 @@ import (
 	"mall/internal/model"
 	"mall/internal/repository"
 	"mall/pkg/cache"
+	"mall/pkg/database"
 	"mall/pkg/errs"
 	"mall/pkg/logger"
 	"mall/pkg/stock"
@@ -59,7 +60,9 @@ type cachedProduct struct {
 
 // ProductService 商品业务规则。
 type ProductService struct {
+	db         *gorm.DB
 	products   repository.ProductRepository
+	skus       repository.SKURepository
 	categories repository.CategoryRepository
 	cache      *cache.Client
 	// 库存闸门：管理端改库存后要把权威值同步过去；nil 表示未启用
@@ -72,13 +75,17 @@ type ProductService struct {
 }
 
 func NewProductService(
+	db *gorm.DB,
 	products repository.ProductRepository,
+	skus repository.SKURepository,
 	categories repository.CategoryRepository,
 	cacheClient *cache.Client,
 	gate *stock.Gate,
 ) *ProductService {
 	return &ProductService{
+		db:           db,
 		products:     products,
+		skus:         skus,
 		categories:   categories,
 		cache:        cacheClient,
 		gate:         gate,
@@ -86,29 +93,50 @@ func NewProductService(
 	}
 }
 
-// Create 创建商品：校验分类 → 解析价格 → 落库（默认下架）。
+// Create 创建商品：校验分类 → 构建 SKU → 落库（默认下架）。
+// 不传 skus 时用 price/stock 生成 DEFAULT 默认 SKU，兼容老客户端。
 func (s *ProductService) Create(ctx context.Context, req dto.CreateProductReq) (*model.Product, error) {
 	if err := s.checkCategory(ctx, req.CategoryID); err != nil {
 		return nil, err
 	}
 
-	price, err := utils.ParsePriceYuan(req.Price)
+	skuModels, err := buildCreateSKUModels(req.SKUs, req.Price, req.Stock)
 	if err != nil {
-		return nil, errs.Wrap(err, errs.CodePriceInvalid, "")
+		return nil, err
+	}
+	summary := summarizeSKUs(skuModels)
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return nil, errs.New(errs.CodeInvalidParam, "商品名称不能为空")
 	}
 
 	product := &model.Product{
 		CategoryID:  req.CategoryID,
-		Name:        strings.TrimSpace(req.Name),
+		Name:        name,
 		Description: req.Description,
-		Price:       price,
-		Stock:       req.Stock,
+		Price:       summary.Price,
+		Stock:       summary.Stock,
+		LockedStock: summary.LockedStock,
+		Sales:       summary.Sales,
 		CoverURL:    req.CoverURL,
 		Status:      model.ProductStatusOffShelf,
 	}
-	if err := s.products.Create(ctx, product); err != nil {
-		return nil, errs.Wrap(err, errs.CodeInternal, "创建商品失败")
+	if err := database.Tx(ctx, s.db, func(txCtx context.Context) error {
+		if err := s.products.Create(txCtx, product); err != nil {
+			return errs.Wrap(err, errs.CodeInternal, "创建商品失败")
+		}
+		for i := range skuModels {
+			skuModels[i].ProductID = product.ID
+			if err := s.skus.Create(txCtx, &skuModels[i]); err != nil {
+				return errs.Wrap(err, errs.CodeInternal, "创建 SKU 失败")
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
+	product.SKUs = skuModels
+
 	// 新商品默认下架，闸门 key 直接清掉；上架时再写入
 	s.syncGate(ctx, product)
 	return product, nil
@@ -220,12 +248,15 @@ func (s *ProductService) Get(ctx context.Context, id uint64) (*model.Product, Ca
 }
 
 // Update 更新商品，只覆盖显式传入的字段。
+//
+// skus 传入时以 SKU 列表为准（旧 price/stock 字段忽略）；不传 skus 时，
+// 旧 price/stock 只允许更新「恰好一个启用 SKU」的商品，多 SKU 必须走 skus。
 func (s *ProductService) Update(ctx context.Context, id uint64, req dto.UpdateProductReq) error {
 	if _, _, err := s.Get(ctx, id); err != nil {
 		return err
 	}
 
-	fields := make(map[string]any, 6)
+	fields := make(map[string]any, 8)
 	if req.CategoryID != nil {
 		if err := s.checkCategory(ctx, *req.CategoryID); err != nil {
 			return err
@@ -233,39 +264,90 @@ func (s *ProductService) Update(ctx context.Context, id uint64, req dto.UpdatePr
 		fields["category_id"] = *req.CategoryID
 	}
 	if req.Name != nil {
-		fields["name"] = strings.TrimSpace(*req.Name)
+		name := strings.TrimSpace(*req.Name)
+		if name == "" {
+			return errs.New(errs.CodeInvalidParam, "商品名称不能为空")
+		}
+		fields["name"] = name
 	}
 	if req.Description != nil {
 		fields["description"] = *req.Description
-	}
-	if req.Price != nil {
-		price, err := utils.ParsePriceYuan(*req.Price)
-		if err != nil {
-			return errs.Wrap(err, errs.CodePriceInvalid, "")
-		}
-		fields["price"] = price
-	}
-	if req.Stock != nil {
-		fields["stock"] = *req.Stock
 	}
 	if req.CoverURL != nil {
 		fields["cover_url"] = *req.CoverURL
 	}
 
-	if len(fields) == 0 {
+	skuWork := req.SKUs != nil || req.Price != nil || req.Stock != nil
+	if req.SKUs != nil && len(*req.SKUs) == 0 {
+		return errs.New(errs.CodeInvalidParam, "skus 不能为空数组")
+	}
+
+	var legacyPrice int64
+	if req.SKUs == nil && req.Price != nil {
+		price, err := utils.ParsePriceYuan(*req.Price)
+		if err != nil {
+			return errs.Wrap(err, errs.CodePriceInvalid, "")
+		}
+		legacyPrice = price
+	}
+	if len(fields) == 0 && !skuWork {
 		return nil
 	}
-	if err := s.products.Update(ctx, id, fields); err != nil {
-		return errs.Wrap(err, errs.CodeInternal, "更新商品失败")
+
+	err := database.Tx(ctx, s.db, func(txCtx context.Context) error {
+		if _, err := s.products.LockByID(txCtx, id); err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errs.New(errs.CodeProductNotFound, "")
+			}
+			return errs.Wrap(err, errs.CodeInternal, "锁定商品失败")
+		}
+
+		if skuWork {
+			current, err := s.skus.ListByProductIDForUpdate(txCtx, id)
+			if err != nil {
+				return errs.Wrap(err, errs.CodeInternal, "查询 SKU 失败")
+			}
+
+			var final []model.ProductSKU
+			if req.SKUs != nil {
+				final, err = buildUpdatedSKUs(current, *req.SKUs)
+			} else {
+				final, err = applyLegacySKUUpdate(current, req.Price != nil, legacyPrice, req.Stock)
+			}
+			if err != nil {
+				return err
+			}
+			if err := persistSKUs(txCtx, s.skus, id, final); err != nil {
+				return err
+			}
+
+			summary := summarizeSKUs(final)
+			fields["price"] = summary.Price
+			fields["stock"] = summary.Stock
+			fields["locked_stock"] = summary.LockedStock
+			fields["sales"] = summary.Sales
+		}
+
+		if len(fields) > 0 {
+			if err := s.products.Update(txCtx, id, fields); err != nil {
+				return errs.Wrap(err, errs.CodeInternal, "更新商品失败")
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
 	s.invalidate(ctx, id)
 
-	// 库存是「覆盖」语义：Redis 可能短暂小于新值（少卖窗口），由对账收敛
-	if updated, err := s.queryProduct(ctx, id); err != nil {
-		logger.L().Warn("同步库存闸门前查询商品失败", zap.Uint64("product_id", id), zap.Error(err))
-	} else {
-		s.syncGate(ctx, updated)
+	if skuWork {
+		// 库存是「覆盖」语义：Redis 可能短暂小于新值（少卖窗口），由对账收敛
+		if updated, err := s.queryProduct(ctx, id); err != nil {
+			logger.L().Warn("同步库存闸门前查询商品失败", zap.Uint64("product_id", id), zap.Error(err))
+		} else {
+			s.syncGate(ctx, updated)
+		}
 	}
 	return nil
 }
@@ -292,7 +374,8 @@ func (s *ProductService) UpdateStatus(ctx context.Context, id uint64, status int
 
 // Delete 软删除商品。
 func (s *ProductService) Delete(ctx context.Context, id uint64) error {
-	if _, _, err := s.Get(ctx, id); err != nil {
+	product, _, err := s.Get(ctx, id)
+	if err != nil {
 		return err
 	}
 	if err := s.products.Delete(ctx, id); err != nil {
@@ -301,9 +384,12 @@ func (s *ProductService) Delete(ctx context.Context, id uint64) error {
 
 	s.invalidate(ctx, id)
 	if s.gate != nil {
-		if err := s.gate.Drop(ctx, id); err != nil {
-			logger.L().Warn("删除库存闸门 key 失败，等待对账收敛",
-				zap.Uint64("product_id", id), zap.Error(err))
+		for i := range product.SKUs {
+			if err := s.gate.Drop(ctx, product.SKUs[i].ID); err != nil {
+				logger.L().Warn("删除库存闸门 key 失败，等待对账收敛",
+					zap.Uint64("product_id", id),
+					zap.Uint64("sku_id", product.SKUs[i].ID), zap.Error(err))
+			}
 		}
 	}
 	return nil
@@ -444,6 +530,7 @@ func (s *ProductService) AdminList(ctx context.Context, req dto.AdminProductList
 		MaxPrice:    maxPrice,
 		Status:      req.Status,
 		OrderBy:     orderBy(req.Sort, req.Order),
+		WithSKUs:    true,
 	}
 
 	list, total, err := s.products.List(ctx, filter)
@@ -561,6 +648,10 @@ func (s *ProductService) readCache(ctx context.Context, key string) (cachedProdu
 	}
 	if isNull {
 		return cachedProduct{null: true, hit: true}, true
+	}
+	// 旧版本缓存只有商品字段、没有 skus：按未命中处理，避免 C 端拿到无法选规格的详情。
+	if len(product.SKUs) == 0 {
+		return cachedProduct{}, false
 	}
 	return cachedProduct{product: &product, hit: true, stale: stale}, true
 }
@@ -721,18 +812,22 @@ func (s *ProductService) invalidate(ctx context.Context, id uint64) {
 	if s.cache == nil {
 		return
 	}
-	if err := s.cache.Delete(ctx, s.cache.ProductKey(id)); err != nil && !errors.Is(err, cache.ErrCircuitOpen) {
+	cacheCtx, cancel := detachedSideEffectContext(ctx)
+	defer cancel()
+
+	if err := s.cache.Delete(cacheCtx, s.cache.ProductKey(id)); err != nil && !errors.Is(err, cache.ErrCircuitOpen) {
 		logger.L().Warn("删除商品缓存失败", zap.Uint64("product_id", id), zap.Error(err))
 	}
 
 	// 列表缓存无法按条件逐个删除：递增版本号，让所有旧列表 key 立刻失效
-	if err := s.cache.BumpVersion(ctx, "product:list"); err != nil && !errors.Is(err, cache.ErrCircuitOpen) {
+	if err := s.cache.BumpVersion(cacheCtx, "product:list"); err != nil && !errors.Is(err, cache.ErrCircuitOpen) {
 		logger.L().Warn("递增商品列表版本号失败", zap.Uint64("product_id", id), zap.Error(err))
 	}
 }
 
-// syncGate 把 MySQL 的权威库存同步到 Redis 准入闸门（覆盖语义）。
+// syncGate 把 MySQL 的权威 SKU 库存同步到 Redis 准入闸门（覆盖语义）。
 //
+// 商品下架或 SKU 停用时必须删 key，否则 Redis 还有可用量，闸门会先放行、MySQL 再拒。
 // 已知取舍：管理端改库存是「直接覆盖」，如果在 Redis SET 成功前有请求进来，
 // 闸门会按旧值（偏小）拒绝，形成毫秒级少卖窗口；SET 失败则一直偏小，
 // 直到对账任务把 MySQL 值写回。方向永远是少卖，不会超卖。
@@ -740,15 +835,18 @@ func (s *ProductService) syncGate(ctx context.Context, product *model.Product) {
 	if s.gate == nil || product == nil {
 		return
 	}
-	var err error
-	if product.Status == model.ProductStatusOnShelf {
-		err = s.gate.Sync(ctx, product.ID, int64(product.Stock))
-	} else {
-		err = s.gate.Drop(ctx, product.ID)
-	}
-	if err != nil {
-		logger.L().Warn("同步库存闸门失败，等待对账收敛",
-			zap.Uint64("product_id", product.ID), zap.Error(err))
+	for i := range product.SKUs {
+		sku := &product.SKUs[i]
+		var err error
+		if product.Status == model.ProductStatusOnShelf && sku.Status == model.SKUStatusEnabled {
+			err = s.gate.Sync(ctx, sku.ID, int64(sku.Stock))
+		} else {
+			err = s.gate.Drop(ctx, sku.ID)
+		}
+		if err != nil {
+			logger.L().Warn("同步库存闸门失败，等待对账收敛",
+				zap.Uint64("product_id", product.ID), zap.Uint64("sku_id", sku.ID), zap.Error(err))
+		}
 	}
 }
 

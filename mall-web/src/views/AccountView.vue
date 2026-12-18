@@ -171,6 +171,10 @@ onMounted(() => {
               继续逛逛
               <AppIcon name="arrow-right" :size="16" />
             </RouterLink>
+            <RouterLink :to="{ name: 'favorites' }" class="btn btn--ghost btn--sm">
+              <AppIcon name="heart" :size="15" />
+              我的收藏
+            </RouterLink>
             <RouterLink :to="{ name: 'addresses' }" class="btn btn--ghost btn--sm">
               <AppIcon name="map-pin" :size="15" />
               收货地址

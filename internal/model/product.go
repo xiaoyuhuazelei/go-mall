@@ -30,6 +30,9 @@ type Product struct {
 
 	// 分类是弱关联，仅在 Preload 时填充
 	Category *Category `gorm:"foreignKey:CategoryID;references:ID"`
+
+	// SKU 按 id 升序在 Preload 时填充；库存与价格以 SKU 为权威
+	SKUs []ProductSKU `gorm:"foreignKey:ProductID;references:ID"`
 }
 
 func (Product) TableName() string {

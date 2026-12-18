@@ -57,6 +57,27 @@ export interface Category {
   created_at: string
 }
 
+export interface ProductSKU {
+  id: number
+  sku_code: string
+  spec: string
+  price: string
+  stock: number
+  sales: number
+  status: ProductStatus
+  is_default: boolean
+}
+
+export interface ProductSKUPayload {
+  id?: number
+  sku_code: string
+  spec: string
+  price: string
+  stock: number
+  status: ProductStatus
+  is_default: boolean
+}
+
 export interface Product {
   id: number
   category_id: number
@@ -68,6 +89,8 @@ export interface Product {
   sales: number
   cover_url: string
   status: ProductStatus
+  skus?: ProductSKU[]
+  default_sku_id?: number
   created_at: string
 }
 
@@ -75,8 +98,9 @@ export interface ProductPayload {
   category_id: number
   name: string
   description: string
-  price: string
-  stock: number
+  price?: string
+  stock?: number
+  skus?: ProductSKUPayload[]
   cover_url: string
 }
 
@@ -110,7 +134,11 @@ export interface UserQuery {
 }
 
 export interface OrderItem {
+  id?: number
   product_id: number
+  sku_id?: number
+  sku_code?: string
+  sku_spec?: string
   product_name: string
   price: string
   quantity: number

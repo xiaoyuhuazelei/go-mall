@@ -12,6 +12,8 @@
  * 参数：
  *   --container mall-mysql
  *   --root-password 123456
+ *   --no-seed    跳过演示数据（004_seed.sql）和演示管理员（008_admin_seed.sql），
+ *                用于预发/临时库；正式生产请使用带版本记录和回滚能力的迁移工具。默认包含 seed，方便本地联调。
  */
 
 import { spawnSync } from "child_process";
@@ -31,6 +33,10 @@ function argValue(name: string, fallback: string): string {
 
 const CONTAINER = argValue("container", "mall-mysql");
 const ROOT_PASSWORD = argValue("root-password", "123456");
+const NO_SEED = argv.includes("--no-seed");
+
+// 这两个文件是演示数据/演示管理员，不属于 schema migration。
+const SEED_FILES = new Set(["004_seed.sql", "008_admin_seed.sql"]);
 
 // ts-node 以 CommonJS 编译，__dirname 可用
 const projectRoot = resolve(__dirname, "..");
@@ -124,7 +130,7 @@ async function main(): Promise<void> {
   }
 
   const files = readdirSync(sqlDir)
-    .filter((file) => file.endsWith(".sql"))
+    .filter((file) => file.endsWith(".sql") && (!NO_SEED || !SEED_FILES.has(file)))
     .sort();
 
   if (files.length === 0) {

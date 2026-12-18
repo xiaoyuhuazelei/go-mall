@@ -14,7 +14,7 @@ import (
 )
 
 // Auth 校验 Authorization: Bearer <token>，通过后把 user_id 写入 ctx。
-// 只校验 token 本身，不查库；用户状态在业务层二次校验。
+// 只校验 token 本身，不查库；账号状态由 RequireActiveUser / RequireAdmin 二次校验。
 func Auth(tokens *utils.TokenManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		header := strings.TrimSpace(c.GetHeader("Authorization"))

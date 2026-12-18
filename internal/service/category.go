@@ -47,6 +47,9 @@ func (s *CategoryService) Create(ctx context.Context, req dto.CreateCategoryReq)
 	}
 
 	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return nil, errs.New(errs.CodeInvalidParam, "分类名称不能为空")
+	}
 	if _, err := s.categories.GetByNameAndParent(ctx, name, req.ParentID); err == nil {
 		return nil, errs.New(errs.CodeCategoryNameExists, "")
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -101,6 +104,9 @@ func (s *CategoryService) Update(ctx context.Context, id uint64, req dto.UpdateC
 	name := current.Name
 	if req.Name != nil {
 		name = strings.TrimSpace(*req.Name)
+		if name == "" {
+			return errs.New(errs.CodeInvalidParam, "分类名称不能为空")
+		}
 	}
 	parentID := current.ParentID
 	if req.ParentID != nil {
@@ -157,8 +163,10 @@ func (s *CategoryService) Update(ctx context.Context, id uint64, req dto.UpdateC
 		return errs.Wrap(err, errs.CodeInternal, "更新分类失败")
 	}
 
-	// 分类名/状态变了，该分类下商品的详情缓存（含 category_name）必须失效
+	// 分类名/状态变了，该分类下商品的详情缓存（含 category_name）必须失效，
+	// 商品列表缓存里的 category_name 也不能继续使用旧版本。
 	s.invalidateProducts(ctx, id)
+	s.bumpProductListVersion(ctx)
 	return nil
 }
 
@@ -242,13 +250,27 @@ func (s *CategoryService) Delete(ctx context.Context, id uint64) error {
 	return nil
 }
 
+// bumpProductListVersion 分类信息变更后让商品列表缓存整体失效。
+func (s *CategoryService) bumpProductListVersion(ctx context.Context) {
+	if s.cache == nil {
+		return
+	}
+	cacheCtx, cancel := detachedSideEffectContext(ctx)
+	defer cancel()
+	if err := s.cache.BumpVersion(cacheCtx, "product:list"); err != nil && !errors.Is(err, cache.ErrCircuitOpen) {
+		logger.L().Warn("分类变更后递增商品列表版本号失败", zap.Error(err))
+	}
+}
+
 // invalidateProducts 分类变更后批量失效该分类下商品的详情缓存。
 func (s *CategoryService) invalidateProducts(ctx context.Context, categoryID uint64) {
 	if s.cache == nil {
 		return
 	}
+	cacheCtx, cancel := detachedSideEffectContext(ctx)
+	defer cancel()
 
-	ids, err := s.products.ListIDsByCategory(ctx, categoryID)
+	ids, err := s.products.ListIDsByCategory(cacheCtx, categoryID)
 	if err != nil {
 		logger.L().Warn("查询分类下商品失败，跳过缓存失效",
 			zap.Uint64("category_id", categoryID), zap.Error(err))
@@ -259,7 +281,7 @@ func (s *CategoryService) invalidateProducts(ctx context.Context, categoryID uin
 	for _, id := range ids {
 		keys = append(keys, s.cache.ProductKey(id))
 	}
-	if err := s.cache.DeleteMany(ctx, keys); err != nil && !errors.Is(err, cache.ErrCircuitOpen) {
+	if err := s.cache.DeleteMany(cacheCtx, keys); err != nil && !errors.Is(err, cache.ErrCircuitOpen) {
 		logger.L().Warn("失效分类下商品缓存失败",
 			zap.Uint64("category_id", categoryID), zap.Int("count", len(keys)), zap.Error(err))
 	}

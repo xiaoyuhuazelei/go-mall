@@ -18,7 +18,9 @@ const isProductsActive = computed(
 )
 const isCartActive = computed(() => route.name === 'cart' || route.name === 'checkout')
 const isAccountActive = computed(() =>
-  ['account', 'orders', 'order-detail', 'login', 'register'].includes(String(route.name)),
+  ['account', 'orders', 'order-detail', 'favorites', 'login', 'register'].includes(
+    String(route.name),
+  ),
 )
 </script>
 

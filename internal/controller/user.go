@@ -89,7 +89,7 @@ func (ctl *UserController) UpdateStatus(c *gin.Context) {
 		return
 	}
 
-	if err := ctl.users.UpdateStatus(c.Request.Context(), operatorID, uri.ID, req.Status); err != nil {
+	if err := ctl.users.UpdateStatus(c.Request.Context(), operatorID, uri.ID, *req.Status); err != nil {
 		response.Fail(c, err)
 		return
 	}
@@ -116,7 +116,7 @@ func (ctl *UserController) UpdateRole(c *gin.Context) {
 		return
 	}
 
-	if err := ctl.users.UpdateRole(c.Request.Context(), operatorID, uri.ID, req.Role); err != nil {
+	if err := ctl.users.UpdateRole(c.Request.Context(), operatorID, uri.ID, *req.Role); err != nil {
 		response.Fail(c, err)
 		return
 	}

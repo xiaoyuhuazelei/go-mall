@@ -6,8 +6,15 @@ server:
   addr: ":8080"
   mode: debug # debug / release / test
   read_timeout: 10s
+  read_header_timeout: 5s
   write_timeout: 10s
+  idle_timeout: 60s
   shutdown_timeout: 10s
+  # 允许通过 X-Forwarded-For / X-Real-IP 传递客户端 IP 的代理。
+  # 本地直连只信任回环；Docker Compose 通过环境变量覆盖为网关网段。
+  trusted_proxies:
+    - 127.0.0.1
+    - "::1"
 
 metrics:
   enabled: true # Prometheus 指标；关闭后 /metrics 不注册，埋点空操作
@@ -24,6 +31,8 @@ ratelimit:
 
 payment:
   enabled: true
+  # 本地演示用的「模拟支付」接口；生产环境启动校验强制要求 false
+  mock_pay_enabled: true
   callback_secret: mall-dev-pay-secret # 模拟网关签名密钥，生产必须换成网关分配的值
   max_skew: 5m # 回调时间戳最大偏差，超出按重放拒绝
 
@@ -48,7 +57,7 @@ mysql:
   conn_max_lifetime: 30m
   log_level: warn # silent / error / warn / info
 
-# 登录模块启用后再用，当前骨架不读取
+# 鉴权配置：生产环境必须使用至少 32 位随机密钥并显式设置 issuer
 jwt:
   secret: change-me-in-prod
   issuer: mall

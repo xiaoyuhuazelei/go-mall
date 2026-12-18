@@ -18,8 +18,9 @@ type CouponCreateReq struct {
 }
 
 // CouponStatusReq 管理端停发/恢复发放。
+// 使用指针区分「字段没传」与「显式传 0（停发）」。
 type CouponStatusReq struct {
-	Status int8 `json:"status" binding:"oneof=0 1"`
+	Status *int8 `json:"status" binding:"required,oneof=0 1"`
 }
 
 // AdminCouponListReq 管理端优惠券列表查询。

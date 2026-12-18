@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -9,6 +10,7 @@ import (
 	"mall/internal/middleware"
 	"mall/internal/repository"
 	"mall/pkg/ctxdata"
+	"mall/pkg/errs"
 	"mall/pkg/metrics"
 	"mall/pkg/ratelimit"
 	"mall/pkg/response"
@@ -25,6 +27,7 @@ type Handlers struct {
 	Orders     *controller.OrderController
 	Addresses  *controller.AddressController
 	Coupons    *controller.CouponController
+	Favorites  *controller.FavoriteController
 	Dashboard  *controller.DashboardController
 }
 
@@ -32,7 +35,9 @@ type Handlers struct {
 type Options struct {
 	Metrics     *metrics.Metrics
 	MetricsPath string
-	// Users 管理员中间件按 user_id 查库确认角色
+	// ReadinessCheck 检查必须依赖（MySQL）；nil 时只报告进程可响应。
+	ReadinessCheck func(context.Context) error
+	// Users 供 RequireActiveUser / RequireAdmin 按 user_id 查库确认账号状态与角色
 	Users repository.UserRepository
 	// 限流：nil 或规则未配置时对应接口不限流
 	Limiter       *ratelimit.Limiter
@@ -43,6 +48,8 @@ type Options struct {
 	// 支付回调签名：PaymentSecret 为空时回调路由不注册
 	PaymentSecret  string
 	PaymentMaxSkew time.Duration
+	// MockPay 是否注册模拟支付接口；生产环境必须关闭。
+	MockPay bool
 }
 
 // orderLimitKey 已登录按用户限流；取不到用户（理论上不会发生）退回按 IP。
@@ -53,14 +60,14 @@ func orderLimitKey(c *gin.Context) string {
 	return ratelimit.KeyIP("order", c.ClientIP())
 }
 
-// New 注册中间件与路由，顺序：RequestID → AccessLog → Recovery → Metrics → CORS。
-// Metrics 放在 Recovery 之后，保证 panic 被兜住后仍能按 500 计数。
+// New 注册中间件与路由，顺序：RequestID → AccessLog → Metrics → Recovery → CORS。
+// Metrics 放在 Recovery 外层，Recovery 处理 panic 后 Metrics 才能看到最终的 500 状态。
 func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Options) {
 	engine.Use(
 		middleware.RequestID(),
 		middleware.AccessLog(),
-		middleware.Recovery(),
 		middleware.Metrics(opts.Metrics),
+		middleware.Recovery(),
 		middleware.CORS(),
 	)
 
@@ -74,6 +81,19 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 
 	engine.GET("/healthz", func(c *gin.Context) {
 		response.OK(c, gin.H{"status": "ok"})
+	})
+	engine.GET("/readyz", func(c *gin.Context) {
+		if opts.ReadinessCheck == nil {
+			response.OK(c, gin.H{"status": "ready"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+		if err := opts.ReadinessCheck(ctx); err != nil {
+			response.Fail(c, errs.Wrap(err, errs.CodeServiceUnavailable, "依赖服务未就绪"))
+			return
+		}
+		response.OK(c, gin.H{"status": "ready"})
 	})
 
 	v1 := engine.Group("/api/v1")
@@ -132,7 +152,8 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 		}
 
 		// ===== 需登录接口 =====
-		authorized := v1.Group("", middleware.Auth(tokens))
+		// Auth 只验签；RequireActiveUser 再查库确认账号仍启用，禁用后旧 token 立即失去业务权限。
+		authorized := v1.Group("", middleware.Auth(tokens), middleware.RequireActiveUser(opts.Users))
 		{
 			authorized.GET("/profile", h.Auth.Me)
 
@@ -154,6 +175,12 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 			authorized.POST("/coupons/:id/claim", h.Coupons.Claim)
 			authorized.GET("/coupons/mine", h.Coupons.Mine)
 
+			// 收藏：列表、幂等收藏/取消，以及商品详情页的收藏状态
+			authorized.GET("/favorites", h.Favorites.List)
+			authorized.POST("/favorites", h.Favorites.Add)
+			authorized.GET("/favorites/:product_id/status", h.Favorites.Status)
+			authorized.DELETE("/favorites/:product_id", h.Favorites.Remove)
+
 			// 下单按用户限流：防连点，同时不误伤正常的并发用户
 			authorized.POST("/orders", middleware.RateLimit(middleware.RateLimitOptions{
 				Limiter: opts.Limiter,
@@ -166,7 +193,10 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 			authorized.GET("/orders/:id", h.Orders.Get)
 			authorized.POST("/orders/:id/cancel", h.Orders.Cancel)
 			authorized.POST("/orders/:id/confirm", h.Orders.ConfirmReceipt)
-			authorized.POST("/orders/:id/pay", h.Orders.Pay)
+			if opts.MockPay {
+				// 该接口不经过真实支付网关，仅本地演示使用；生产环境不注册。
+				authorized.POST("/orders/:id/pay", h.Orders.Pay)
+			}
 		}
 
 		// ===== 管理员接口 =====
@@ -200,4 +230,9 @@ func New(engine *gin.Engine, h *Handlers, tokens *utils.TokenManager, opts Optio
 			admin.DELETE("/products/:id", h.Products.Delete)
 		}
 	}
+
+	// 未匹配路径也使用统一 envelope，避免 Gin 默认返回纯文本 404。
+	engine.NoRoute(func(c *gin.Context) {
+		response.Fail(c, errs.New(errs.CodeNotFound, "接口不存在"))
+	})
 }

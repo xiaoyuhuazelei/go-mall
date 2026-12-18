@@ -9,6 +9,8 @@ import vue from '@vitejs/plugin-vue'
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   const apiTarget = env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:8080'
+  // 本地开发默认显示模拟支付；生产构建默认隐藏，只有明确传 true 才展示。
+  const mockPayEnabled = env.VITE_MOCK_PAY_ENABLED || (mode === 'production' ? 'false' : 'true')
 
   return {
     // 生产构建默认部署在 /mall/；本地开发仍使用根路径，方便直接打开 5174。
@@ -39,6 +41,9 @@ export default defineConfig(({ mode }) => {
           changeOrigin: true,
         },
       },
+    },
+    define: {
+      'import.meta.env.VITE_MOCK_PAY_ENABLED': JSON.stringify(mockPayEnabled),
     },
     build: {
       outDir: 'dist',

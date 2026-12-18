@@ -18,6 +18,7 @@ import { formatDate, formatPrice } from '@/utils/format'
 
 const route = useRoute()
 const toast = useToastStore()
+const mockPayEnabled = import.meta.env.VITE_MOCK_PAY_ENABLED !== 'false'
 
 const order = ref<Order | null>(null)
 const loading = ref(true)
@@ -78,7 +79,7 @@ async function load(): Promise<void> {
 }
 
 async function payOrder(): Promise<void> {
-  if (!order.value) return
+  if (!mockPayEnabled || !order.value) return
   if (!window.confirm(`确认支付 ${formatPrice(order.value.total_amount)} 吗？当前为演示支付，不会产生真实扣款。`)) {
     return
   }
@@ -175,8 +176,9 @@ watch(
         <!-- 刚下单成功的一次性提示；若订单已经支付/取消，则不再显示 -->
         <div v-if="created && order.status === 0" class="notice notice--success created-notice">
           <AppIcon name="check" :size="16" />
-          <span>订单已经提交成功。你可以在下面继续完成支付。</span>
+          <span>{{ mockPayEnabled ? '订单已经提交成功。你可以在下面继续完成模拟支付。' : '订单已经提交成功，请等待支付渠道完成支付。' }}</span>
           <button
+            v-if="mockPayEnabled"
             type="button"
             class="btn btn--text created-notice__link"
             :disabled="paying"
@@ -206,12 +208,13 @@ watch(
 
               <div v-if="order.status === 0" class="order-overview__actions">
                 <button
+                  v-if="mockPayEnabled"
                   type="button"
                   class="btn btn--primary btn--lg"
                   :disabled="paying || canceling"
                   @click="payOrder"
                 >
-                  {{ paying ? '支付处理中…' : '立即支付' }}
+                  {{ paying ? '模拟支付中…' : '模拟支付' }}
                 </button>
                 <button
                   type="button"
@@ -253,7 +256,7 @@ watch(
               <div class="order-items__list">
                 <article
                   v-for="item in order.items || []"
-                  :key="`${item.product_id}-${item.product_name}`"
+                  :key="`${item.sku_id}-${item.id}`"
                   class="order-item"
                 >
                   <RouterLink
@@ -269,6 +272,9 @@ watch(
                     >
                       {{ item.product_name }}
                     </RouterLink>
+                    <p v-if="item.sku_spec" class="order-item__sku">
+                      规格：{{ item.sku_spec }}<template v-if="item.sku_code"> · {{ item.sku_code }}</template>
+                    </p>
                     <p>{{ formatPrice(item.price) }} × {{ item.quantity }}</p>
                   </div>
                   <strong>{{ formatPrice(item.amount) }}</strong>
@@ -499,6 +505,10 @@ watch(
   margin-top: 0.2rem;
   color: var(--ink-3);
   font-size: 0.7rem;
+}
+
+.order-item__info .order-item__sku {
+  color: var(--ink-2);
 }
 
 .order-item > strong {

@@ -28,6 +28,7 @@ type IconName =
   | 'shield'
   | 'sparkle'
   | 'lock'
+  | 'heart'
 
 const props = withDefaults(
   defineProps<{
@@ -71,6 +72,8 @@ const icons: Record<IconName, string> = {
     '<path d="M12 3 5 6v5c0 4.6 2.9 8.1 7 10 4.1-1.9 7-5.4 7-10V6l-7-3Z"/><path d="m9 12 2 2 4-4"/>',
   sparkle: '<path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3Z"/>',
   lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+  heart:
+    '<path d="M12 20s-8-4.9-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 9c0 6.1-8 11-8 11Z"/>',
 }
 
 const markup = computed(() => icons[props.name] || '')

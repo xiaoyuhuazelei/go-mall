@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -41,6 +42,9 @@ type RateLimitConfig struct {
 // PaymentConfig 支付网关回调（模拟网关）。
 type PaymentConfig struct {
 	Enabled bool `mapstructure:"enabled"`
+	// MockPayEnabled 是否注册「模拟支付」接口 POST /orders/:id/pay。
+	// 该接口不经过真实支付网关，只用于本地演示；生产环境必须关闭。
+	MockPayEnabled bool `mapstructure:"mock_pay_enabled"`
 	// CallbackSecret 校验回调签名用的密钥，生产环境必须覆盖为网关分配的值
 	CallbackSecret string `mapstructure:"callback_secret"`
 	// MaxSkew 回调时间戳与服务器时间的最大允许偏差，防重放
@@ -53,11 +57,16 @@ type AppConfig struct {
 }
 
 type ServerConfig struct {
-	Addr            string        `mapstructure:"addr"`
-	Mode            string        `mapstructure:"mode"`
-	ReadTimeout     time.Duration `mapstructure:"read_timeout"`
-	WriteTimeout    time.Duration `mapstructure:"write_timeout"`
-	ShutdownTimeout time.Duration `mapstructure:"shutdown_timeout"`
+	Addr              string        `mapstructure:"addr"`
+	Mode              string        `mapstructure:"mode"`
+	ReadTimeout       time.Duration `mapstructure:"read_timeout"`
+	ReadHeaderTimeout time.Duration `mapstructure:"read_header_timeout"`
+	WriteTimeout      time.Duration `mapstructure:"write_timeout"`
+	IdleTimeout       time.Duration `mapstructure:"idle_timeout"`
+	ShutdownTimeout   time.Duration `mapstructure:"shutdown_timeout"`
+	// TrustedProxies 允许注入 X-Forwarded-For / X-Real-IP 的代理 IP 或 CIDR。
+	// 默认只信任本机回环；容器部署时必须显式设置为网关地址/网段。
+	TrustedProxies []string `mapstructure:"trusted_proxies"`
 }
 
 // MetricsConfig Prometheus 指标暴露。
@@ -163,7 +172,7 @@ func (c StockConfig) ReserveTTLOrDefault(orderTimeout time.Duration) time.Durati
 	return orderTimeout + 10*time.Minute
 }
 
-// JWTConfig 预留给后续登录模块，当前骨架未启用。
+// JWTConfig 登录签发与校验配置。
 type JWTConfig struct {
 	Secret string        `mapstructure:"secret"`
 	Issuer string        `mapstructure:"issuer"`
@@ -182,6 +191,7 @@ func Load(path string) (*Config, error) {
 	v.SetEnvPrefix("MALL")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
+	v.AllowEmptyEnv(true)
 	setDefaults(v)
 
 	// 显式绑定每个已知 key：viper 的 Unmarshal 只遍历 AllKeys，
@@ -212,8 +222,11 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("server.addr", ":8080")
 	v.SetDefault("server.mode", "release")
 	v.SetDefault("server.read_timeout", "10s")
+	v.SetDefault("server.read_header_timeout", "5s")
 	v.SetDefault("server.write_timeout", "10s")
+	v.SetDefault("server.idle_timeout", "60s")
 	v.SetDefault("server.shutdown_timeout", "10s")
+	v.SetDefault("server.trusted_proxies", []string{"127.0.0.1", "::1"})
 	v.SetDefault("metrics.enabled", false)
 	v.SetDefault("metrics.path", "/metrics")
 	v.SetDefault("ratelimit.enabled", true)
@@ -224,9 +237,12 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("ratelimit.order_rate", 20)
 	v.SetDefault("ratelimit.order_burst", 50)
 	v.SetDefault("payment.enabled", true)
+	// 只用于本地演示；生产环境启动校验会强制要求关闭。
+	v.SetDefault("payment.mock_pay_enabled", true)
 	v.SetDefault("payment.callback_secret", "mall-dev-pay-secret")
 	v.SetDefault("payment.max_skew", "5m")
 	v.SetDefault("log.level", "info")
+	v.SetDefault("log.filename", "logs/app.log")
 	v.SetDefault("log.max_size", 100)
 	v.SetDefault("log.max_age", 7)
 	v.SetDefault("log.max_backups", 10)
@@ -234,6 +250,9 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("log.console", true)
 	v.SetDefault("mysql.host", "127.0.0.1")
 	v.SetDefault("mysql.port", 3306)
+	v.SetDefault("mysql.user", "")
+	v.SetDefault("mysql.password", "")
+	v.SetDefault("mysql.database", "")
 	v.SetDefault("mysql.charset", "utf8mb4")
 	v.SetDefault("mysql.max_idle_conns", 10)
 	v.SetDefault("mysql.max_open_conns", 100)
@@ -241,6 +260,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("mysql.log_level", "warn")
 	v.SetDefault("redis.host", "127.0.0.1")
 	v.SetDefault("redis.port", 6379)
+	v.SetDefault("redis.password", "")
 	v.SetDefault("redis.db", 0)
 	v.SetDefault("redis.pool_size", 20)
 	v.SetDefault("redis.dial_timeout", "3s")
@@ -270,6 +290,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("stock.reserve_ttl", "0s")
 	v.SetDefault("stock.reconcile_interval", "1m")
 	v.SetDefault("stock.reconcile_batch", 500)
+	v.SetDefault("jwt.secret", "")
+	v.SetDefault("jwt.issuer", "")
 	v.SetDefault("jwt.expire", "24h")
 }
 
@@ -288,6 +310,8 @@ func (c *Config) validate() error {
 	switch {
 	case strings.TrimSpace(c.Server.Addr) == "":
 		return fmt.Errorf("config: server.addr 不能为空")
+	case c.Server.ReadTimeout <= 0 || c.Server.ReadHeaderTimeout <= 0 || c.Server.WriteTimeout <= 0 || c.Server.IdleTimeout <= 0 || c.Server.ShutdownTimeout <= 0:
+		return fmt.Errorf("config: server.read_timeout/read_header_timeout/write_timeout/idle_timeout/shutdown_timeout 必须大于 0")
 	case c.Metrics.Enabled && !strings.HasPrefix(c.Metrics.Path, "/"):
 		return fmt.Errorf("config: metrics.path 必须以 / 开头（当前 %q）", c.Metrics.Path)
 	case c.RateLimit.Enabled && (c.RateLimit.LoginRate <= 0 || c.RateLimit.LoginBurst <= 0):
@@ -300,14 +324,26 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: payment 启用时 callback_secret 不能为空")
 	case c.Payment.Enabled && c.Payment.MaxSkew <= 0:
 		return fmt.Errorf("config: payment 启用时 max_skew 必须大于 0")
+	case c.IsProd() && c.Payment.MockPayEnabled:
+		return fmt.Errorf("config: 生产环境必须关闭 payment.mock_pay_enabled（模拟支付接口）")
+	case c.IsProd() && c.Payment.Enabled && c.Payment.CallbackSecret == "mall-dev-pay-secret":
+		return fmt.Errorf("config: 生产环境必须替换默认 payment.callback_secret")
 	case c.MySQL.Host == "" || c.MySQL.User == "" || c.MySQL.Database == "":
 		return fmt.Errorf("config: mysql.host/user/database 不能为空")
+	case c.IsProd() && (strings.EqualFold(c.MySQL.User, "root") || c.MySQL.Password == "123456"):
+		return fmt.Errorf("config: 生产环境必须使用非 root MySQL 用户和非演示密码")
+	case c.IsProd() && strings.TrimSpace(c.Redis.Password) == "":
+		return fmt.Errorf("config: 生产环境必须配置 Redis 密码")
 	case c.MySQL.Port <= 0:
 		return fmt.Errorf("config: mysql.port 非法: %d", c.MySQL.Port)
 	case c.Redis.Port <= 0:
 		return fmt.Errorf("config: redis.port 非法: %d", c.Redis.Port)
+	case c.Redis.DialTimeout <= 0:
+		return fmt.Errorf("config: redis.dial_timeout 必须大于 0")
 	case c.Redis.ProductTTL <= 0:
 		return fmt.Errorf("config: redis.product_ttl 必须大于 0")
+	case c.Redis.NullTTL <= 0:
+		return fmt.Errorf("config: redis.null_ttl 必须大于 0")
 	case c.Redis.LockTTL < 2*time.Second:
 		return fmt.Errorf("config: redis.lock_ttl 不能小于 2s（刷新超时按 2/3 推导，太小会导致刷新频繁超时）")
 	case c.Redis.StaleRetention <= 0:
@@ -350,10 +386,31 @@ func (c *Config) validate() error {
 			c.Stock.ReserveTTL, c.Order.Timeout)
 	case c.Server.Mode != "debug" && c.Server.Mode != "release" && c.Server.Mode != "test":
 		return fmt.Errorf("config: server.mode 只能是 debug/release/test")
+	case c.IsProd() && (c.JWT.Secret == "change-me-in-prod" || c.JWT.Secret == "mall-demo-secret-key-please-change"):
+		return fmt.Errorf("config: 生产环境必须替换默认 jwt.secret")
+	case c.IsProd() && len(c.JWT.Secret) < 32:
+		return fmt.Errorf("config: 生产环境 jwt.secret 长度至少 32 位")
 	case len(c.JWT.Secret) < 16:
 		return fmt.Errorf("config: jwt.secret 长度至少 16 位")
-	case c.IsProd() && c.JWT.Secret == "change-me-in-prod":
-		return fmt.Errorf("config: 生产环境必须替换默认 jwt.secret")
+	case c.IsProd() && strings.TrimSpace(c.JWT.Issuer) == "":
+		return fmt.Errorf("config: 生产环境 jwt.issuer 不能为空")
+	case c.JWT.Expire <= 0:
+		return fmt.Errorf("config: jwt.expire 必须大于 0")
+	}
+	for _, raw := range c.Server.TrustedProxies {
+		proxy := strings.TrimSpace(raw)
+		if proxy == "" {
+			return fmt.Errorf("config: server.trusted_proxies 不能包含空值")
+		}
+		if strings.Contains(proxy, "/") {
+			if _, _, err := net.ParseCIDR(proxy); err != nil {
+				return fmt.Errorf("config: server.trusted_proxies 含非法 CIDR %q", raw)
+			}
+			continue
+		}
+		if net.ParseIP(proxy) == nil {
+			return fmt.Errorf("config: server.trusted_proxies 含非法 IP %q", raw)
+		}
 	}
 	return nil
 }

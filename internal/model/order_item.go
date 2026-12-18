@@ -8,6 +8,9 @@ type OrderItem struct {
 	ID          uint64    `gorm:"column:id;primaryKey;autoIncrement"`
 	OrderID     uint64    `gorm:"column:order_id;not null"`
 	ProductID   uint64    `gorm:"column:product_id;not null"`
+	SKUID       uint64    `gorm:"column:sku_id;not null"`
+	SKUCode     string    `gorm:"column:sku_code;type:varchar(64);not null;default:''"`
+	SKUSpec     string    `gorm:"column:sku_spec;type:varchar(100);not null;default:''"`
 	ProductName string    `gorm:"column:product_name;type:varchar(64);not null"`
 	Price       int64     `gorm:"column:price;not null"`
 	Quantity    int       `gorm:"column:quantity;not null"`

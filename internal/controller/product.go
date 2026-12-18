@@ -61,7 +61,7 @@ func (ctl *ProductController) Get(c *gin.Context) {
 		return
 	}
 	ctl.recordCache("product_detail", cacheStatus)
-	response.OK(c, dto.NewProductResp(product))
+	response.OK(c, dto.NewPublicProductResp(product))
 }
 
 // List GET /api/v1/products
@@ -139,7 +139,7 @@ func (ctl *ProductController) UpdateStatus(c *gin.Context) {
 		return
 	}
 
-	if err := ctl.products.UpdateStatus(c.Request.Context(), uri.ID, req.Status); err != nil {
+	if err := ctl.products.UpdateStatus(c.Request.Context(), uri.ID, *req.Status); err != nil {
 		response.Fail(c, err)
 		return
 	}

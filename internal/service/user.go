@@ -32,6 +32,11 @@ func (s *UserService) Create(ctx context.Context, req dto.CreateUserReq) (*model
 		return nil, errs.Wrap(err, errs.CodeInternal, "查询用户失败")
 	}
 
+	// bcrypt 的明文上限是 72 字节；中文密码可能 32 个字符就超过上限。
+	if len(req.Password) > 72 {
+		return nil, errs.New(errs.CodeInvalidParam, "密码长度不能超过 72 字节")
+	}
+
 	hashed, err := utils.HashPassword(req.Password)
 	if err != nil {
 		return nil, errs.Wrap(err, errs.CodeInternal, "密码加密失败")
@@ -49,6 +54,10 @@ func (s *UserService) Create(ctx context.Context, req dto.CreateUserReq) (*model
 	}
 
 	if err := s.users.Create(ctx, user); err != nil {
+		// 并发同名、重复邮箱或与软删除账号冲突都会落到唯一索引。
+		if repository.IsDuplicateKey(err) {
+			return nil, errs.New(errs.CodeUserExists, "用户名或邮箱已存在")
+		}
 		return nil, errs.Wrap(err, errs.CodeInternal, "创建用户失败")
 	}
 	return user, nil

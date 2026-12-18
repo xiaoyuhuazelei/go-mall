@@ -27,7 +27,7 @@ func TestAcquireReleaseAndIdempotentRelease(t *testing.T) {
 		t.Fatalf("Sync: %v", err)
 	}
 
-	items := []stock.Item{{ProductID: 1, Quantity: 2}}
+	items := []stock.Item{{SKUID: 1, Quantity: 2}}
 	ok, err := gate.Acquire(ctx, "order-1", items)
 	if err != nil || !ok {
 		t.Fatalf("Acquire = (%v, %v), want (true, nil)", ok, err)
@@ -37,7 +37,7 @@ func TestAcquireReleaseAndIdempotentRelease(t *testing.T) {
 	}
 
 	// 库存不够：明确拒绝，且不应扣减
-	ok, err = gate.Acquire(ctx, "order-2", []stock.Item{{ProductID: 1, Quantity: 4}})
+	ok, err = gate.Acquire(ctx, "order-2", []stock.Item{{SKUID: 1, Quantity: 4}})
 	if err != nil || ok {
 		t.Fatalf("库存不足时 Acquire = (%v, %v), want (false, nil)", ok, err)
 	}
@@ -62,21 +62,21 @@ func TestAcquireReleaseAndIdempotentRelease(t *testing.T) {
 	}
 }
 
-// TestUnwarmedSkipped 未预热（Redis 里没有 avail key）时闸门放行，交给 MySQL 裁决。
+// TestUnwarmedSkipped 未预热（Redis 里没有 SKU avail key）时闸门放行，交给 MySQL 裁决。
 func TestUnwarmedSkipped(t *testing.T) {
 	gate := newGate(t)
 	ctx := context.Background()
 
-	ok, err := gate.Acquire(ctx, "order-x", []stock.Item{{ProductID: 99, Quantity: 1}})
+	ok, err := gate.Acquire(ctx, "order-x", []stock.Item{{SKUID: 99, Quantity: 1}})
 	if err != nil || !ok {
-		t.Fatalf("未预热商品 Acquire = (%v, %v), want (true, nil)", ok, err)
+		t.Fatalf("未预热 SKU Acquire = (%v, %v), want (true, nil)", ok, err)
 	}
 	if _, warmed, _ := gate.Avail(ctx, 99); warmed {
-		t.Fatal("未预热商品的 Avail 应返回 warmed=false")
+		t.Fatal("未预热 SKU 的 Avail 应返回 warmed=false")
 	}
 }
 
-// TestDropRemovesAvail 下架/删除商品后清掉 Redis 可用量，避免对账把脏值写回。
+// TestDropRemovesAvail 商品下架/删除或 SKU 停用后清掉 Redis 可用量，避免对账把脏值写回。
 func TestDropRemovesAvail(t *testing.T) {
 	gate := newGate(t)
 	ctx := context.Background()
@@ -97,11 +97,11 @@ func TestNilGatePassthrough(t *testing.T) {
 	var gate *stock.Gate
 	ctx := context.Background()
 
-	ok, err := gate.Acquire(ctx, "order-y", []stock.Item{{ProductID: 1, Quantity: 1}})
+	ok, err := gate.Acquire(ctx, "order-y", []stock.Item{{SKUID: 1, Quantity: 1}})
 	if err != nil || !ok {
 		t.Fatalf("nil gate Acquire = (%v, %v), want (true, nil)", ok, err)
 	}
-	if err := gate.Release(ctx, "order-y", []stock.Item{{ProductID: 1, Quantity: 1}}); err != nil {
+	if err := gate.Release(ctx, "order-y", []stock.Item{{SKUID: 1, Quantity: 1}}); err != nil {
 		t.Fatalf("nil gate Release: %v", err)
 	}
 }

@@ -2,18 +2,18 @@
 
 `go-mall` 的用户商城前端：Vue 3 + TypeScript + Vite + Pinia + Vue Router + Axios。
 
-它复用后端既有接口（含 C1 补齐的收货地址簿、C2 补齐的满减优惠券），不新增收藏、修改个人资料等能力。视觉上使用独立的商城风格：奶油底色、朱红与琥珀点缀、衬线标题、自绘商品封面占位图和移动优先的底部导航，不套用管理后台的 Element Plus 外观。
+它复用后端既有接口（含 C1 补齐的收货地址簿、C2 补齐的满减优惠券、C4 补齐的多规格 SKU），不新增收藏、修改个人资料等能力。视觉上使用独立的商城风格：奶油底色、朱红与琥珀点缀、衬线标题、自绘商品封面占位图和移动优先的底部导航，不套用管理后台的 Element Plus 外观。
 
 ## 功能
 
 - 首页：主视觉、分类入口、本周精选、新到好物、购物提示
 - 分类与搜索：按分类树筛选、关键词搜索、价格区间、排序、分页
-- 商品详情：价格、库存、销量、数量选择、加入购物车、立即购买、同分类推荐
-- 购物车：选择商品、全选、修改数量、删除、清空、结算清单
+- 商品详情：按启用 SKU 选择规格，价格/库存/销量随规格切换，数量选择、加入购物车、立即购买、同分类推荐
+- 购物车：选择商品、全选、修改数量、删除、清空、结算清单；不同规格作为独立条目展示 SKU 规格
 - 结算下单：优先选择地址簿（默认预选，可切换手动填写），选择可用优惠券并实时预览优惠金额，填写收货人/手机号/地址/备注，带 `Idempotency-Key` 提交订单
 - 优惠券：领券中心（库存进度、未开始/已领完/已领取状态）、我的优惠券（可使用/已使用/已过期）、每人限领一张
 - 收货地址：地址列表、新增、编辑、删除、设为默认（默认地址在前）
-- 订单：订单列表、状态筛选、订单详情、模拟支付、取消、确认收货；展示商品合计、优惠券冲抵与实付金额
+- 订单：订单列表、状态筛选、订单详情、模拟支付、取消、确认收货；展示 SKU 规格快照、商品合计、优惠券冲抵与实付金额
 - 账号：注册、登录、个人中心、订单概览、退出登录
 - 登录态：JWT 存 `localStorage`；401 自动清理并带着当前地址回到登录页
 - 响应式：桌面端完整导航，移动端底部 Tab Bar 与移动搜索
@@ -31,7 +31,7 @@
 先启动后端（只启 MySQL/Redis 后 `go run`，或用 Compose 的 `app1`），再启动前端：
 
 ```powershell
-cd E:\wxworkspace\mall\mall-web
+cd mall-web
 npm.cmd install
 npm.cmd run dev
 ```
@@ -45,7 +45,7 @@ npm.cmd run dev
 ### nvm-windows：只让当前进程使用 Node 22.10.0
 
 ```powershell
-cd E:\wxworkspace\mall\mall-web
+cd mall-web
 
 .\start-dev.cmd install         # npm install（首次会生成 package-lock.json）
 .\start-dev.cmd                 # npm run dev
@@ -109,7 +109,8 @@ npm.cmd run preview    # 预览 dist/，默认 4174，路径 /mall/
 
 说明：
 
-- 前端只调用后端接口，不直接访问数据库/缓存；地址簿接口随 C1 在后端补齐，满减优惠券接口随 C2 在后端补齐；
+- 前端只调用后端接口，不直接访问数据库/缓存；地址簿接口随 C1 在后端补齐，满减优惠券接口随 C2 在后端补齐，多规格 SKU 接口随 C4 补齐；
+- 商品详情按默认/首个启用 SKU 预选，加购和立即购买传 `sku_id`；同一商品不同规格在购物车中是独立条目，订单明细以下单时的 SKU 规格/编码为快照；
 - 订单列表接口目前不返回商品明细，列表页展示订单号、状态、实付金额、优惠信息和收货信息，商品明细在订单详情页查看；
 - 下单时前端生成 `Idempotency-Key` 并暂存在 `sessionStorage`，同一标签页刷新后仍会复用；下单成功后清除，重复请求由后端返回同一订单；
 - 选中地址簿地址时只提交 `address_id`（同时附带快照字段，后端以地址为准）；手动填写时才使用 `sessionStorage` 结算草稿回填；
@@ -118,12 +119,21 @@ npm.cmd run preview    # 预览 dist/，默认 4174，路径 /mall/
 
 ## 生产构建与部署
 
+本地 Compose 演示默认显式开启模拟支付按钮；正式构建需同时关闭后端接口和前端按钮：`payment.mock_pay_enabled=false`、`VITE_MOCK_PAY_ENABLED=false`。
+
 ```powershell
-cd E:\wxworkspace\mall
+# 本地演示：从仓库根目录执行，Compose 默认打开模拟支付
+# 在仓库根目录执行
 docker compose -f deploy/docker-compose.yml up -d --build --remove-orphans
+
+# 生产静态构建示例：从 mall-web 目录执行
+$env:VITE_MOCK_PAY_ENABLED = "false"
+npm.cmd run build
 ```
 
 部署链路：
+
+> CI 会在 Node 20 上执行 `npm ci`、`npm run typecheck` 和 `npm run build`；本地开发/构建仍只需要 Node 18.18+。
 
 ```text
 mall-web 源码

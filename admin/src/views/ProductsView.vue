@@ -65,6 +65,19 @@ function productStatusMeta(status: ProductStatus) {
   return PRODUCT_STATUS_META[status]
 }
 
+function skuSummary(product: Product): string {
+  const skus = product.skus ?? []
+  if (skus.length === 0) return '—'
+  const active = skus.filter((sku) => sku.status === 1)
+  const preferred =
+    active.find((sku) => sku.is_default) ??
+    active[0] ??
+    skus.find((sku) => sku.is_default) ??
+    skus[0]
+  if (!preferred) return '—'
+  return skus.length > 1 ? `${preferred.spec} 等 ${skus.length} 个` : preferred.spec
+}
+
 function buildParams(): ProductQuery {
   const params: ProductQuery = { page: query.page, size: query.size }
   const keyword = query.keyword.trim()
@@ -214,7 +227,7 @@ onMounted(async () => {
     <PageHeader
       eyebrow="CATALOG"
       title="商品管理"
-      description="维护商品价格、库存、分类与上下架状态，管理端可直接查看包括下架商品在内的全部商品。"
+      description="维护商品、SKU 价格与库存、分类和上下架状态；管理端可直接查看包括下架商品在内的全部商品。"
     >
       <template #actions>
         <el-button :icon="Refresh" @click="loadProducts">刷新</el-button>
@@ -283,13 +296,19 @@ onMounted(async () => {
           </template>
         </el-table-column>
 
-        <el-table-column label="售价" width="115">
+        <el-table-column label="起售价" width="115">
           <template #default="{ row }">
             <span class="mall-money">{{ formatPrice(row.price) }}</span>
           </template>
         </el-table-column>
 
-        <el-table-column label="库存" width="92">
+        <el-table-column label="规格" min-width="150">
+          <template #default="{ row }">
+            <span class="mall-muted">{{ skuSummary(row) }}</span>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="可售库存" width="98">
           <template #default="{ row }">
             <span :class="['stock-number', { 'is-empty': row.stock <= 0 }]">
               {{ row.stock }}

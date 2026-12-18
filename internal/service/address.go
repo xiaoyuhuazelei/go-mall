@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"unicode/utf8"
 
 	"gorm.io/gorm"
@@ -21,14 +22,35 @@ const (
 )
 
 // AddressService 收货地址业务规则。
-// 默认地址切换和删除后的默认地址提升都放在事务内，尽量保证每个用户最多一个默认地址。
+// 默认地址切换和删除后的默认地址提升都放在事务内，并通过用户行锁串行化同一用户的地址写操作；
+// 数据库唯一索引作为最后一道「每个用户最多一个默认地址」约束。
 type AddressService struct {
 	db        *gorm.DB
 	addresses repository.AddressRepository
+	users     repository.UserRepository
 }
 
-func NewAddressService(db *gorm.DB, addresses repository.AddressRepository) *AddressService {
-	return &AddressService{db: db, addresses: addresses}
+func NewAddressService(
+	db *gorm.DB,
+	addresses repository.AddressRepository,
+	users repository.UserRepository,
+) *AddressService {
+	return &AddressService{db: db, addresses: addresses, users: users}
+}
+
+// lockUser 锁定当前用户行，串行化同一用户的地址数量与默认地址切换。
+func (s *AddressService) lockUser(ctx context.Context, userID uint64) error {
+	user, err := s.users.LockByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errs.New(errs.CodeTokenInvalid, "")
+		}
+		return errs.Wrap(err, errs.CodeInternal, "锁定用户失败")
+	}
+	if user.Status != model.UserStatusActive {
+		return errs.New(errs.CodeUserDisabled, "")
+	}
+	return nil
 }
 
 // List 地址列表：默认地址在前，其余按 id 倒序。
@@ -51,11 +73,15 @@ func (s *AddressService) Create(ctx context.Context, userID uint64, req dto.Addr
 		District:      req.District,
 		Detail:        req.Detail,
 	}
+	normalizeAddress(address)
 	if err := validateAddress(address); err != nil {
 		return nil, err
 	}
 
 	if err := database.Tx(ctx, s.db, func(txCtx context.Context) error {
+		if err := s.lockUser(txCtx, userID); err != nil {
+			return err
+		}
 		count, err := s.addresses.CountByUser(txCtx, userID)
 		if err != nil {
 			return errs.Wrap(err, errs.CodeInternal, "查询收货地址数量失败")
@@ -92,11 +118,15 @@ func (s *AddressService) Update(ctx context.Context, userID, id uint64, req dto.
 		District:      req.District,
 		Detail:        req.Detail,
 	}
+	normalizeAddress(address)
 	if err := validateAddress(address); err != nil {
 		return err
 	}
 
 	return database.Tx(ctx, s.db, func(txCtx context.Context) error {
+		if err := s.lockUser(txCtx, userID); err != nil {
+			return err
+		}
 		existing, err := s.addresses.GetByUserAndID(txCtx, userID, id)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -123,6 +153,9 @@ func (s *AddressService) Update(ctx context.Context, userID, id uint64, req dto.
 // SetDefault 设为默认：同一事务内先清旧默认再设置，重复设置也安全。
 func (s *AddressService) SetDefault(ctx context.Context, userID, id uint64) error {
 	return database.Tx(ctx, s.db, func(txCtx context.Context) error {
+		if err := s.lockUser(txCtx, userID); err != nil {
+			return err
+		}
 		if _, err := s.addresses.GetByUserAndID(txCtx, userID, id); err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return errs.New(errs.CodeAddressNotFound, "")
@@ -146,6 +179,9 @@ func (s *AddressService) SetDefault(ctx context.Context, userID, id uint64) erro
 // Delete 删除地址：删的是默认地址时，把剩余地址中最近更新的一条提升为默认。
 func (s *AddressService) Delete(ctx context.Context, userID, id uint64) error {
 	return database.Tx(ctx, s.db, func(txCtx context.Context) error {
+		if err := s.lockUser(txCtx, userID); err != nil {
+			return err
+		}
 		existing, err := s.addresses.GetByUserAndID(txCtx, userID, id)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -179,8 +215,22 @@ func (s *AddressService) Delete(ctx context.Context, userID, id uint64) error {
 	})
 }
 
-// validateAddress 与 orders.receiver_address 字段对齐：拼出的单行地址不能超过 200 字。
+func normalizeAddress(address *model.UserAddress) {
+	address.ReceiverName = strings.TrimSpace(address.ReceiverName)
+	address.Province = strings.TrimSpace(address.Province)
+	address.City = strings.TrimSpace(address.City)
+	address.District = strings.TrimSpace(address.District)
+	address.Detail = strings.TrimSpace(address.Detail)
+}
+
+// validateAddress 与 orders.receiver_address 字段对齐：必填文本非空，拼出的单行地址不能超过 200 字。
 func validateAddress(address *model.UserAddress) error {
+	if address.ReceiverName == "" {
+		return errs.New(errs.CodeInvalidParam, "收货人不能为空")
+	}
+	if address.Detail == "" {
+		return errs.New(errs.CodeInvalidParam, "详细地址不能为空")
+	}
 	if utf8.RuneCountInString(address.FullAddress()) > maxAddressLength {
 		return errs.New(errs.CodeInvalidParam, "收货地址过长（最多 200 字）")
 	}

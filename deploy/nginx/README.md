@@ -25,7 +25,7 @@ admin 源码                                 mall-web 源码
 ```
 
 - `admin-build`、`mall-build` 构建完成后退出，不需要常驻；
-- `nginx` 等待两个构建任务都成功结束（`service_completed_successfully`）后才启动，并依赖 `app1` / `app2` 已启动；
+- `nginx` 等待两个构建任务都成功结束（`service_completed_successfully`）以及 `app1` / `app2` 通过 `/healthz` 健康检查后才启动；
 - 修改任一前端源码后重新执行 `docker compose ... up -d --build`，会重新生成对应静态资源卷；
 - 管理后台生产构建 base 为 `/admin/`，用户商城生产构建 base 为 `/mall/`，本地开发都使用根路径；
 - 两个前端工程的静态文件都由同一个 Nginx 提供，API 同样统一走 `/api/`。
@@ -41,7 +41,7 @@ docker rm -f mall-admin
 完整启动：
 
 ```powershell
-cd E:\wxworkspace\mall
+# 在仓库根目录执行
 docker compose -f deploy/docker-compose.yml up -d --build --remove-orphans
 ```
 
@@ -87,7 +87,7 @@ docker exec mall-nginx nginx -s reload
 直接编辑宿主机文件即可，不需要重建镜像：
 
 ```powershell
-# 1. 编辑 E:\wxworkspace\mall\deploy\nginx\nginx.conf
+# 1. 编辑 deploy/nginx/nginx.conf
 
 # 2. 校验配置
 docker exec mall-nginx nginx -t

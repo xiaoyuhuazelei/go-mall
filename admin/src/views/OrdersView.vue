@@ -296,7 +296,7 @@ onMounted(() => {
 
           <div class="items-head">
             <strong>商品明细</strong>
-            <span>下单时快照，不受后续商品改名调价影响</span>
+            <span>下单时快照，含 SKU 规格/编码，不受后续商品改名调价影响</span>
           </div>
 
           <el-table :data="detail.items || []" size="small" border empty-text="暂无商品明细">
@@ -304,7 +304,12 @@ onMounted(() => {
               <template #default="{ row }">
                 <div class="item-product">
                   <strong>{{ row.product_name }}</strong>
-                  <span>商品 #{{ row.product_id }}</span>
+                  <span v-if="row.sku_spec" class="item-sku">规格：{{ row.sku_spec }}</span>
+                  <span>
+                    商品 #{{ row.product_id }}
+                    <template v-if="row.sku_id"> · SKU #{{ row.sku_id }}</template>
+                    <template v-if="row.sku_code">（{{ row.sku_code }}）</template>
+                  </span>
                 </div>
               </template>
             </el-table-column>
@@ -561,6 +566,11 @@ onMounted(() => {
 .item-product span {
   color: #a2aebe;
   font-size: 9.5px;
+}
+
+.item-product .item-sku {
+  color: #687b94;
+  font-size: 10.5px;
 }
 
 .detail-total {
