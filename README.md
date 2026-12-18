@@ -1,3 +1,5 @@
+[English](README.en.md) | 简体中文
+
 # go-mall
 
 [![CI](https://github.com/xiaoyuhuazelei/go-mall/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaoyuhuazelei/go-mall/actions/workflows/ci.yml)
@@ -447,17 +449,17 @@ curl.exe http://127.0.0.1:9090/alerts
 | PATCH | /api/v1/users/:id/role | ✅ 管理员 | 授予/取消管理员角色（不能降级当前登录账号） |
 | POST | /api/v1/auth/login | - | 登录，返回 JWT |
 | GET | /api/v1/profile | ✅ | 当前登录用户 |
-| POST | /api/v1/categories | ✅ 管理员 | 创建分类（支持 `parent_id`，最多 3 级） |
+| POST | /api/v1/admin/categories | ✅ 管理员 | 创建分类（支持 `parent_id`，最多 3 级） |
 | GET | /api/v1/categories | - | 分类列表（扁平，含 `parent_id`） |
 | GET | /api/v1/categories/tree | - | 分类树（嵌套 `children`） |
-| PUT | /api/v1/categories/:id | ✅ 管理员 | 更新分类（可移动 `parent_id`，防环） |
-| DELETE | /api/v1/categories/:id | ✅ 管理员 | 删除分类（有子分类/商品则拒绝） |
-| POST | /api/v1/products | ✅ 管理员 | 创建商品（默认下架）；支持 `skus`，不传则用旧 `price`/`stock` 生成默认 SKU，商品 `price`/`stock` 返回聚合值 |
+| PUT | /api/v1/admin/categories/:id | ✅ 管理员 | 更新分类（可移动 `parent_id`，防环） |
+| DELETE | /api/v1/admin/categories/:id | ✅ 管理员 | 删除分类（有子分类/商品则拒绝） |
+| POST | /api/v1/admin/products | ✅ 管理员 | 创建商品（默认下架）；支持 `skus`，不传则用旧 `price`/`stock` 生成默认 SKU，商品 `price`/`stock` 返回聚合值 |
 | GET | /api/v1/products | - | 商品列表（仅上架，`category_id` 自动包含子分类；支持 keyword/min_price/max_price/sort；价格/库存为聚合值） |
 | GET | /api/v1/products/:id | - | 商品详情（含启用 SKU 与 `default_sku_id`） |
-| PUT | /api/v1/products/:id | ✅ 管理员 | 更新商品；`skus` 传全量列表（含 id 可更新已有 SKU、status 启停），旧 `price`/`stock` 仅用于单启用 SKU 兼容 |
-| PATCH | /api/v1/products/:id/status | ✅ 管理员 | 上下架（聚合库存为 0 不可上架） |
-| DELETE | /api/v1/products/:id | ✅ 管理员 | 删除商品（软删除，SKU 行保留） |
+| PUT | /api/v1/admin/products/:id | ✅ 管理员 | 更新商品；`skus` 传全量列表（含 id 可更新已有 SKU、status 启停），旧 `price`/`stock` 仅用于单启用 SKU 兼容 |
+| PATCH | /api/v1/admin/products/:id/status | ✅ 管理员 | 上下架（聚合库存为 0 不可上架） |
+| DELETE | /api/v1/admin/products/:id | ✅ 管理员 | 删除商品（软删除，SKU 行保留） |
 | POST | /api/v1/cart/items | ✅ | 加购（优先 `sku_id`，兼容旧 `product_id`；已存在则累加） |
 | GET | /api/v1/cart | ✅ | 购物车列表（实时 SKU 价格/库存与规格） |
 | PUT | /api/v1/cart/items/:id | ✅ | 修改数量（1~99） |
@@ -550,7 +552,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/api/v1/profile `
 | --- | --- | --- |
 | 1xxxx | 10000-10006 | 通用：内部错误、参数错误、404、401、403、限流、依赖未就绪（503） |
 | 2xxxx | 20001-20005 | 用户：不存在、已存在、密码错误、token 无效、账号禁用 |
-| 3xxxx | 30001-30008 | 分类与商品：不存在、重名、有子分类/商品、价格非法、库存非法、分类层级超限 |
+| 3xxxx | 30001-30012 | 分类与商品：不存在、重名、有子分类/商品、价格非法、库存非法、分类层级超限、SKU 不存在/停用/编码或规格重复 |
 | 4xxxx | 40001-40014 | 购物车、订单、地址与优惠券：项不存在、数量非法、订单不存在、库存不足、已下架、状态非法、购物车为空、幂等请求处理中、收货地址不存在、优惠券不存在、已领完、重复领取、不可用、未达门槛 |
 | 5xxxx | 50001-50002 | 支付回调：验签失败（401）、金额与订单不一致（400） |
 
