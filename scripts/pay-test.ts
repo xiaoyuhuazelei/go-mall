@@ -117,7 +117,7 @@ function api(
 
 function checkCode(result: ApiResult, status: number, code: number, label: string): void {
   const ok = result.status === status && Boolean(result.body && result.body.code === code);
-  check(label, ok, `want ${status}/${code}, got ${result.status}/${result.body ? result.body.code : "-"}: ${result.raw}`);
+  check(ok, label, `want ${status}/${code}, got ${result.status}/${result.body ? result.body.code : "-"}: ${result.raw}`);
 }
 
 function dataOf(result: ApiResult): any {
